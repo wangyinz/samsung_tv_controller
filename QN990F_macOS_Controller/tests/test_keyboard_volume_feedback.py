@@ -196,6 +196,21 @@ class KeyboardFeedbackTests(unittest.TestCase):
             self.assertTrue(vol.handle_key("down"))
             self.wait_for(lambda: [("setVolume", [11])] in tx.posts)
 
+    def test_windows_down_during_check_routes_once_with_verified_floor(self):
+        for level, routed in ((12, True), (10, False)):
+            with self.subTest(level=level), self.system("Windows") as (tx, vol, status):
+                vol._reader.direct = (("LAN UPnP", lambda: level),)
+                tx.actual = level
+                with vol._lock:
+                    vol._feedback_state = "waiting"
+                    vol._feedback_due = time.monotonic()
+                self.assertEqual(vol.handle_key("down", wait_for_baseline=True), routed)
+                if routed:
+                    self.wait_for(lambda: [("setVolume", [11])] in tx.posts)
+                    self.assertEqual(tx.posts.count([("setVolume", [11])]), 1)
+                else:
+                    self.assertEqual(tx.posts, [])
+
     def test_disconnect_discards_pending_feedback_and_syncs_new_session(self):
         for platform in ("macOS", "Windows"):
             with self.subTest(platform=platform), self.system(platform) as (tx, vol, status):

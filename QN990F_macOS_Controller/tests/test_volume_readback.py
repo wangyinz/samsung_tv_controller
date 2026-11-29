@@ -41,6 +41,13 @@ class ReadbackTests(unittest.TestCase):
         self.upnp.assert_not_called()
         self.refresh.assert_not_called()
 
+    def test_periodic_sync_can_read_locally_without_waiting_for_cloud(self):
+        self.ddc.return_value = 12
+        self.assertEqual(self.r.read(self.fence, sync_remote=True,
+                                     prefer_direct=True)[::2], (12, "HDMI DDC"))
+        self.refresh.assert_not_called()
+        self.cloud.assert_not_called()
+
     def test_automatic_sync_refreshes_before_get_even_with_working_ddc_and_menu_cooldown(self):
         calls = []
         self.ddc.return_value = 99

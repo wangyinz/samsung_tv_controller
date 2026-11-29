@@ -236,10 +236,11 @@ Volume keys:
     per one-second batch window when the command worker is available.
     When the bound TV is detected at startup or reconnects, the controller
     requests SmartThings refresh and reads the reported volume automatically.
-    It repeats while connected and awake (tv_volume_refresh_seconds: default
-    and minimum 30 seconds). DDC/UPnP provide fallbacks; an old cloud value
-    never counts as a new measurement. Menu-only checks try local reads first
-    and can refresh stale cloud data once per five minutes. A volume adjustment
+    While connected and awake, periodic checks run every tv_volume_refresh_seconds
+    (default and minimum 30 seconds). They try DDC/UPnP first, then request a
+    SmartThings refresh if neither gives a fresh reading. An old cloud value
+    never counts as a new measurement. Menu-only checks use the same local-first
+    order and can refresh stale cloud data once per five minutes. A volume adjustment
     also triggers a separate readback after the write; rapid gestures share a
     trailing check, at most once per 15 seconds. On Apple Silicon
     run Install-DDC.command once to install the optional DDC reader. Use

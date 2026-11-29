@@ -2502,6 +2502,8 @@ class VolumeCoordinator:
         self.config = config
         self.tv = tv
         self._lock = threading.Lock()
+        self._baseline_ready = threading.Condition(self._lock)
+        self._key_wait_until = 0.0
         self._stop = threading.Event()
         self._commands = queue.SimpleQueue()
         self._connection_epoch = 0
@@ -2651,7 +2653,8 @@ class VolumeCoordinator:
         if notify:
             self._commands.put(("flush_volume", epoch))
 
-    def handle_key(self, direction: str, system_is_max=False, *, check_hdmi=True) -> bool:
+    def handle_key(self, direction: str, system_is_max=False, *, check_hdmi=True,
+                   wait_for_baseline=False) -> bool:
         if check_hdmi and not hdmi_target_connected(self.config):
             self.disconnected()
             return False
@@ -2682,6 +2685,24 @@ class VolumeCoordinator:
 
         floor = int(self.config["tv_volume_floor"])
         with self._lock:
+            if (wait_for_baseline and floor > 0 and not self._has_key_baseline()
+                    and not self._buffer_deadline and self._inflight is None
+                    and self._reader is not None and self._menu_hdmi_connected
+                    and callable(getattr(self.tv, "set_volume", None))
+                    and time.monotonic() >= self._key_wait_until):
+                # Only the dedicated global-hotkey worker may wait for a sample.
+                # Route the original key normally at the floor or on timeout.
+                now = time.monotonic()
+                epoch = self._connection_epoch
+                self._key_wait_until = now + 2.0
+                self._feedback_due = now
+                self._feedback_state = "baseline"
+                self._baseline_ready.wait_for(
+                    lambda: self._has_key_baseline() or not self._menu_hdmi_connected
+                    or epoch != self._connection_epoch or self._stop.is_set(), timeout=0.8)
+                if (epoch != self._connection_epoch or not self._menu_hdmi_connected
+                        or self._stop.is_set()):
+                    return False
             if not self._has_key_baseline():
                 # An opposite step can cancel an unsent increase without taking
                 # an unknown TV below its floor. Other decreases stay native.
@@ -2691,7 +2712,8 @@ class VolumeCoordinator:
                 # Pass this key to Windows, but obtain a safe baseline for the
                 # next press instead of requiring the user to open the tray.
                 if (self._reader is not None and self._menu_hdmi_connected
-                        and callable(getattr(self.tv, "set_volume", None)) and self._feedback_state != "waiting"):
+                        and callable(getattr(self.tv, "set_volume", None))
+                        and self._feedback_state not in {"waiting", "baseline"}):
                     self._feedback_due = time.monotonic() + self.FEEDBACK_SETTLE
                     self._feedback_state = "baseline"
                 return False
@@ -2721,11 +2743,13 @@ class VolumeCoordinator:
             self._inflight = self._relative_delta = None
             self._feedback_state = ""
             self._feedback_due = 0.0
+            self._key_wait_until = 0.0
             self._last_accepted_volume = None
             self._buffer_deadline = 0.0
             self._buffer_start_volume = None
             self._estimate_valid_until = 0.0
             self._menu_completed_id = self._menu_request_id
+            self._baseline_ready.notify_all()
         self._publish_menu_status()
 
     def on_hdmi_connected(self) -> None:
@@ -2850,8 +2874,8 @@ class VolumeCoordinator:
                 session = self._menu_session
                 connected = self._menu_hdmi_connected
                 busy = self._inflight or self._buffer_deadline
-                if (not busy and self._feedback_due
-                        and now >= max(self._feedback_due, self._feedback_not_before)):
+                if (not busy and self._feedback_due and now >= self._feedback_due
+                        and (self._feedback_state == "baseline" or now >= self._feedback_not_before)):
                     ticket = (self._connection_epoch, self._volume_write_generation)
                     self._feedback_due = 0.0
                 feedback_queued = bool(self._feedback_due)
@@ -2906,6 +2930,7 @@ class VolumeCoordinator:
                 return
             known = None if self._volume_is_local else (self._tv_volume, fence)
             last_set = self._last_accepted_volume
+            after_write = ticket is not None and time.monotonic() >= self._feedback_not_before
         if self._reader is None:
             report = self.tv.get_volume()
             source = "SmartThings"
@@ -2918,7 +2943,8 @@ class VolumeCoordinator:
                             and write_generation == self._volume_write_generation
                             and not self._inflight and not self._buffer_deadline)
             sample = self._reader.read(fence, demand, known=known, last_set=last_set, valid=still_current,
-                                       after_write=ticket is not None, sync_remote=sync is not None)
+                                       after_write=after_write, sync_remote=sync is not None,
+                                       prefer_direct=bool(sync and sync[1] == "periodic"))
             if self._stop.is_set() or not self._reader.allowed():
                 return
             report, source = (sample[:2], sample[2]) if sample else (None, "")
@@ -2945,6 +2971,7 @@ class VolumeCoordinator:
                 self._read_source = source
                 self._feedback_state = ""
                 self._estimate_valid_until = 0.0
+                self._baseline_ready.notify_all()
                 if ticket is not None:
                     logger.info("Keyboard/slider volume feedback: level=%d source=%s", value, source)
                 if sync:
@@ -3099,10 +3126,12 @@ class Controller:
             return True
         return False
 
-    def handle_volume_key(self, direction: str, system_is_max=False, *, check_hdmi=True) -> bool:
+    def handle_volume_key(self, direction: str, system_is_max=False, *, check_hdmi=True,
+                          wait_for_baseline=False) -> bool:
         if self.volume is None or not self.config["enable_volume_control"]:
             return False
-        return self.volume.handle_key(direction, system_is_max, check_hdmi=check_hdmi)
+        return self.volume.handle_key(direction, system_is_max, check_hdmi=check_hdmi,
+                                      wait_for_baseline=wait_for_baseline)
 
     def _set_picture_off_state(self, off: bool) -> None:
         with self._state_lock:
@@ -3629,7 +3658,10 @@ def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
         input_window = RawInputWindow(config)
         input_window.create()
         if config["enable_volume_control"]:
-            volume_hook = GlobalVolumeHotkeys(controller.handle_volume_key)
+            volume_hook = GlobalVolumeHotkeys(
+                lambda direction, at_max: controller.handle_volume_key(
+                    direction, at_max, wait_for_baseline=True)
+            )
             try:
                 volume_hook.install()
             except Exception as exc:

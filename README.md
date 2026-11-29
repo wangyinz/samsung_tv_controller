@@ -257,9 +257,11 @@ left blank.
   A partial or ambiguous response is never replayed.
 - When the bound HDMI TV is first detected (including daemon startup) or
   reconnects, SmartThings mode requests a device refresh, then reads the TV's
-  reported volume. It repeats this sync while connected and awake, by default
-  every 30 seconds (`tv_volume_refresh_seconds` in `config.json`, minimum 30).
-  This picks up changes from the TV's own remote without a keypress or menu open.
+  reported volume. While awake, periodic sync runs every 30 seconds by default
+  (`tv_volume_refresh_seconds` in `config.json`, minimum 30). It checks the
+  local HDMI and UPnP readers first, then requests a SmartThings refresh if
+  they cannot provide a fresh reading. This also picks up changes from the
+  TV's own remote without waiting for a keypress or menu open.
 - After a write settles, the controller checks the actual level without waiting
   for the menu to open. If the local readers and cloud status have no fresh
   value, it requests a device refresh and reads back. Further gestures share a
@@ -333,11 +335,11 @@ LAN mode displays an explanation in place of an active slider.
 ### Reading the actual TV volume
 
 The Mac and Windows menus identify the source of a reading. The background
-reader runs independently of keyboard input. For connection and periodic sync,
-it starts with SmartThings refresh/read and falls back to the local readers if
-there is no fresh report. Menu-only and post-write checks try the local paths
-first. Reads are suspended while disconnected or in Picture Off; an overdue
-sync resumes when the bound TV is awake.
+reader runs independently of keyboard input. Connection sync starts with
+SmartThings refresh/read. Periodic, menu-only and post-write checks try the
+local paths first and request a SmartThings refresh if they cannot provide a
+fresh report. Reads are suspended while disconnected or in Picture Off; an
+overdue sync resumes when the bound TV is awake.
 
 1. **HDMI DDC/CI** reads the physical display's speaker-volume control (VCP
    `0x62`). Windows uses its native monitor API and skips ambiguous or cloned

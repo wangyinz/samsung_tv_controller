@@ -2412,7 +2412,8 @@ class VolumeCoordinator:
                             and write_generation == self._volume_write_generation
                             and not self._inflight and not self._buffer_deadline)
             sample = self._reader.read(fence, demand, known=known, last_set=last_set, valid=still_current,
-                                       after_write=ticket is not None, sync_remote=sync is not None)
+                                       after_write=ticket is not None, sync_remote=sync is not None,
+                                       prefer_direct=bool(sync and sync[1] == "periodic"))
             if self._stop.is_set() or not self._reader.allowed():
                 return
             report, source = (sample[:2], sample[2]) if sample else (None, "")

@@ -193,16 +193,16 @@ class VolumeReadback:
         self.disputed = {}
 
     def read(self, fence, demand=False, *, known=None, last_set=None, valid=lambda: True,
-             after_write=False, sync_remote=False):
+             after_write=False, sync_remote=False, prefer_direct=False):
         def allowed():
             return not self.stop.is_set() and valid() and self.allowed()
         def recent(report):
             now = time.time()
             return report and fence < report[1] <= now and now - report[1] <= 120
 
-        # Connect/periodic sync explicitly asks the bound TV to report first.
-        # A successful local read or a seemingly recent cache must not skip it.
-        if sync_remote and self.cloud and allowed():
+        # On connection, ask the bound TV to report. During periodic sync,
+        # prefer a fresh direct sample if one is available.
+        if sync_remote and not prefer_direct and self.cloud and allowed():
             remote = self._refresh_then_read(allowed, recent, scheduled=True)
             if remote is not None:
                 return remote
@@ -235,7 +235,11 @@ class VolumeReadback:
             except (OSError, ValueError, RuntimeError, ET.ParseError, http.client.HTTPException, subprocess.SubprocessError) as exc:
                 self.retry_at[name] = time.monotonic() + 300
                 self.logger.info("%s volume unavailable (%s); retry in 5 min", name, type(exc).__name__)
-        if sync_remote or not self.cloud or not allowed():
+        if sync_remote:
+            if prefer_direct and self.cloud and allowed():
+                return self._refresh_then_read(allowed, recent, scheduled=True)
+            return None
+        if not self.cloud or not allowed():
             return None
         report = self.cloud()
         if recent(report) and allowed():
