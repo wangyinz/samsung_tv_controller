@@ -129,7 +129,7 @@ echo "Control connection:"
 echo "  1. Direct LAN WebSocket (original mode)"
 echo "  2. SmartThings cloud (for networks where a VPN or policy blocks TV LAN access)"
 
-if [[ ! -f "$SCRIPT_DIR/QN990FController.py" || ! -f "$SCRIPT_DIR/volume_readback.py" ]]; then
+if [[ ! -f "$SCRIPT_DIR/QN990FController.py" || ! -f "$SCRIPT_DIR/volume_readback.py" || ! -f "$SCRIPT_DIR/teams_audio.py" || ! -f "$SCRIPT_DIR/hubdeck_media.py" ]]; then
   echo "Controller files are missing. Keep all extracted files together."
   exit 1
 fi
@@ -212,6 +212,8 @@ rm -f "$APP_DIR/launchd.out.log" "$APP_DIR/launchd.err.log"
 step "Copying controller files"
 cp "$SCRIPT_DIR/QN990FController.py" "$CONTROLLER"
 cp "$SCRIPT_DIR/volume_readback.py" "$APP_DIR/volume_readback.py"
+cp "$SCRIPT_DIR/teams_audio.py" "$APP_DIR/teams_audio.py"
+cp "$SCRIPT_DIR/hubdeck_media.py" "$APP_DIR/hubdeck_media.py"
 cp "$SCRIPT_DIR/Configure.command" "$APP_DIR/Configure.command"
 cp "$SCRIPT_DIR/Reauthorize.command" "$APP_DIR/Reauthorize.command"
 cp "$SCRIPT_DIR/RepairInputMonitoring.command" "$APP_DIR/RepairInputMonitoring.command"

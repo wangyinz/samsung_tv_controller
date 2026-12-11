@@ -236,6 +236,9 @@ Press the configured hotkey to blank the picture:
 Afterward, press a non-modifier key, click a mouse button, or use the wheel to
 restore the picture. Modifier keys alone do not wake it.
 
+For a **Cooler Master MasterHUB with HubDeck**, see [setting up the volume dial](HubDeck/README.md).
+The dial must send volume-up/down keystrokes to use the same routing as the keyboard.
+
 Integrated volume control is optional during installation. Rerun the installer
 to enable or disable it; an upgrade keeps the current choice when the prompt is
 left blank.
@@ -249,6 +252,15 @@ left blank.
   are tolerated across macOS updates, while another physical HDMI sink is rejected.
   Volume keys for other HDMI devices, Mac speakers, and headphones never alter TV volume. The bound
   TV output uses its full range from 0 to 100.
+- In a Mac Teams meeting, the default output may be **Microsoft Teams Audio** while
+  the meeting plays through the TV. Volume keys follow the bound TV only if Core
+  Audio confirms it is Teams' sole playback destination besides the loopback.
+  With SmartThings, click or drag **Control Center → Sound** and release to set
+  that percentage on the TV for levels from 0 to 99. The system slider still
+  displays the virtual device's level. Teams may reset it to 100%, so the
+  controller ignores that value even if Control Center is open. To deliberately
+  reach 100, use the volume keys or the controller's **TV** menu. The TV menu
+  also shows the last reported TV volume.
 - TV-directed keys are combined until there is a 350 ms gap (up to one second
   per batch while holding a key). With a trustworthy
   starting level, SmartThings receives one absolute target. Otherwise, four

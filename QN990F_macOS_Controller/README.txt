@@ -25,6 +25,7 @@ Makes a compatible Samsung TV behave more like a conventional computer display o
    A variable endpoint suffix is normalized so an OS update does not break an
    otherwise unchanged physical-device binding. Other HDMI devices, Mac speakers,
    and headphones remain entirely under macOS control.
+   A Teams meeting can also use this bound output through its virtual audio device.
 
 6. Provides a TV menu-bar status item with repair, rebinding, reauthorization,
    restart, and log actions.
@@ -222,6 +223,8 @@ After Picture Off:
     -> The picture is restored automatically.
 
 Volume keys:
+    For a Cooler Master MasterHUB running HubDeck, use the repository's
+    HubDeck/Configure-macOS.command to map rotary turns to volume keys.
     Integrated volume control is optional during installation. Rerun
     INSTALL.command to enable, disable, or bind it to a different TV output. The
     installer requires the configured TV to be selected as the current macOS sound output
@@ -230,6 +233,16 @@ Volume keys:
     update; that suffix is intentionally ignored. A different physical UID remains a
     mismatch. Only the confirmed fixed-volume output routes Volume Up and Volume Down to
     the TV across its full 0-100 range. Every other output remains under macOS control.
+    If Microsoft Teams Audio is the default, the controller checks the output
+    devices of active Teams processes. Only the bound TV as the sole destination
+    besides the Teams loopback qualifies. Using a headset, multiple destinations,
+    or an unidentifiable route leaves TV volume alone. No device switch is needed.
+    In SmartThings mode a deliberate click or drag on Control Center > Sound
+    sets a level from 0 to 99 on the TV after release. The system slider displays
+    Teams' own level. A virtual-device reading of 100% is ignored, even during
+    a click, so a driver reset cannot turn the TV up to maximum. To deliberately
+    reach 100, use the volume keys or the controller's TV menu. That menu also
+    shows the last TV volume report.
     TV-volume steps within 350 ms combine into one target if the starting level
     is known, or net relative commands in batches of up to ten per SmartThings
     request if unknown. Opposite steps cancel. A held key flushes at least once

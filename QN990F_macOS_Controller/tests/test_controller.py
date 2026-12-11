@@ -15,6 +15,7 @@ from unittest import mock
 
 
 CONTROLLER_PATH = Path(__file__).parents[1] / "QN990FController.py"
+sys.path.insert(0, str(CONTROLLER_PATH.parent))
 TEST_HOME = tempfile.TemporaryDirectory()
 
 fake_samsungtvws = types.ModuleType("samsungtvws")
@@ -206,6 +207,21 @@ def controller_config(control_method="lan"):
 
 
 class FakeBackend:
+    output_route = controller.MacOSBackend.output_route
+
+    def default_output_id(self):
+        return 42
+
+    def audio_device_info(self, _device):
+        info = {"uid": "built-in", "transport": "bltn"}
+        if hasattr(self, "default_audio_output_info"):
+            info.update(self.default_audio_output_info())
+        return info
+
+    def volume_scalars(self, _device):
+        adjustable, at_max = getattr(self, "system_volume_state", lambda: (True, False))()
+        return [1.0 if at_max else .5] if adjustable else []
+
     def __init__(self, idle=0.0):
         self.idle = idle
         self.idle_calls = 0

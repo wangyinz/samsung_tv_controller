@@ -606,6 +606,13 @@ class MacOSBackend:
             c_void_p, POINTER(c_uint32), c_void_p,
         ]
         self.coreaudio.AudioObjectGetPropertyData.restype = c_int32
+        self.coreaudio.AudioObjectGetPropertyDataSize.argtypes = [
+            c_uint32, POINTER(AudioObjectPropertyAddress), c_uint32, c_void_p, POINTER(c_uint32),
+        ]
+        self.coreaudio.AudioObjectGetPropertyDataSize.restype = c_int32
+        from teams_audio import SliderGesture
+        self.teams_slider = SliderGesture()
+        self.hubdeck_keys = queue.Queue(maxsize=64)
 
         self._handler_ref = c_void_p()
         self._hotkey_ref = c_void_p()
@@ -671,32 +678,54 @@ class MacOSBackend:
         finally:
             self.corefoundation.CFRelease(value)
 
-    def default_audio_output_info(self):
-        device_id = c_uint32()
-        self._audio_property(
-            self.K_AUDIO_OBJECT_SYSTEM_OBJECT,
-            self.K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-            self.K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            device_id,
-        )
-        if not device_id.value:
+    def audio_uint(self, object_id, selector):
+        return self._audio_property(object_id, fourcc(selector), fourcc("glob"), c_uint32())
+
+    def audio_string(self, object_id, selector):
+        return self._audio_string_property(object_id, fourcc(selector))
+
+    def audio_ids(self, object_id, selector, scope):
+        address = ctypes.byref(AudioObjectPropertyAddress(fourcc(selector), fourcc(scope), 0))
+        size = c_uint32()
+        status = self.coreaudio.AudioObjectGetPropertyDataSize(
+            object_id, address, 0, None, ctypes.byref(size))
+        if status or size.value % 4 or size.value > 65536:
+            raise RuntimeError("Unavailable Core Audio object list: " + selector)
+        if not size.value:
+            return []
+        objects = (c_uint32 * (size.value // 4))()
+        status = self.coreaudio.AudioObjectGetPropertyData(
+            object_id, address, 0, None, ctypes.byref(size), objects)
+        if status or size.value % 4 or size.value > ctypes.sizeof(objects):
+            raise RuntimeError("Core Audio object list changed: " + selector)
+        return list(objects[:size.value // 4])
+
+    def default_output_id(self):
+        device_id = self.audio_uint(1, "dOut")
+        if not device_id:
             raise RuntimeError("Core Audio has no default output device.")
+        return device_id
+
+    def default_audio_output_info(self):
+        return self.audio_device_info(self.default_output_id())
+
+    def audio_device_info(self, device_id):
         transport = c_uint32()
         self._audio_property(
-            device_id.value,
+            device_id,
             self.K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE,
             self.K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
             transport,
         )
         uid = self._audio_string_property(
-            device_id.value, self.K_AUDIO_DEVICE_PROPERTY_DEVICE_UID
+            device_id, self.K_AUDIO_DEVICE_PROPERTY_DEVICE_UID
         )
         return {
             "name": self._audio_string_property(
-                device_id.value, self.K_AUDIO_OBJECT_PROPERTY_NAME
+                device_id, self.K_AUDIO_OBJECT_PROPERTY_NAME
             ),
             "manufacturer": self._audio_string_property(
-                device_id.value, self.K_AUDIO_OBJECT_PROPERTY_MANUFACTURER
+                device_id, self.K_AUDIO_OBJECT_PROPERTY_MANUFACTURER
             ),
             "uid": uid,
             "physical_uid": physical_audio_output_uid(uid),
@@ -705,20 +734,13 @@ class MacOSBackend:
             ),
         }
 
-    def system_volume_state(self):
-        device_id = c_uint32()
-        self._audio_property(
-            self.K_AUDIO_OBJECT_SYSTEM_OBJECT,
-            self.K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-            self.K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            device_id,
-        )
+    def volume_scalars(self, device_id):
         volumes = []
         for element in (0, 1, 2):
             volume = ctypes.c_float()
             try:
                 self._audio_property(
-                    device_id.value,
+                    device_id,
                     self.K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR,
                     self.K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT,
                     volume,
@@ -727,10 +749,38 @@ class MacOSBackend:
             except RuntimeError:
                 continue
             volumes.append(float(volume.value))
+        return volumes
+
+    def system_volume_state(self):
+        volumes = self.volume_scalars(self.default_output_id())
         # Fixed-volume HDMI devices expose no writable scalar; in that case
         # local volume is effectively already at its ceiling.
         adjustable = bool(volumes)
         return adjustable, not adjustable or all(value >= 0.999 for value in volumes)
+
+    def output_route(self, bound_uid):
+        from teams_audio import LOOPBACK_UID, playback_device
+        device = self.default_output_id()
+        info = self.audio_device_info(device)
+        if info["transport"] == "virt" and info["uid"] == LOOPBACK_UID:
+            sink = playback_device(self, device, bound_uid, audio_output_matches)
+            if sink and self.default_output_id() == device:
+                return False, True, True, sink
+            # The loopback is never itself a bindable physical sink.
+            return True, False, False, None
+        volumes = self.volume_scalars(device)
+        if volumes:
+            return True, all(v >= .999 for v in volumes), False, None
+        return False, True, audio_output_matches(bound_uid, info["uid"]), info
+
+    def teams_slider_level(self, route):
+        if self.default_output_id() != route[0]:
+            return None
+        try:
+            scalar = self._audio_property(route[0], fourcc("volm"), fourcc("outp"), ctypes.c_float())
+        except RuntimeError:
+            return None
+        return round(100 * scalar) if 0 <= scalar <= 1 else None
 
     def system_volume_is_max(self) -> bool:
         return self.system_volume_state()[1]
@@ -877,6 +927,7 @@ class MacOSBackend:
             run_loop = c_void_p()
             scheduled = False
             opened = False
+            close_clicks = None
             startup_error = None
             try:
                 manager = c_void_p(self.iokit.IOHIDManagerCreate(None, 0))
@@ -910,12 +961,28 @@ class MacOSBackend:
                     raise RuntimeError(f"IOHIDManagerOpen failed: IOReturn {status}.")
                 self._volume_run_loop = run_loop
                 self._volume_hid_manager = manager
+                if handler and hasattr(self, "teams_slider"):
+                    try:
+                        from teams_audio import watch_control_center
+                        try:
+                            close_clicks = watch_control_center(self, run_loop, self.teams_slider, self._queue_hubdeck_key)
+                        except (ImportError, AttributeError, OSError) as exc:
+                            logger.warning("HubDeck media-key listener unavailable: %s", exc)
+                        if close_clicks:
+                            logger.info("HubDeck software volume-key listener ready")
+                        else:
+                            close_clicks = watch_control_center(self, run_loop, self.teams_slider)
+                        logger.info("Control Center slider listener: %s", "ready" if close_clicks else "unavailable")
+                    except (OSError, AttributeError) as exc:
+                        logger.warning("Control Center slider listener unavailable: %s", exc)
                 logger.info("Direct HID input manager started: access=%d", access)
                 ready.set()
                 self.corefoundation.CFRunLoopRun()
             except Exception as exc:
                 startup_error = str(exc)
             finally:
+                if close_clicks:
+                    close_clicks()
                 if scheduled:
                     self.iokit.IOHIDManagerUnscheduleFromRunLoop(
                         manager, run_loop, self._run_loop_default_mode
@@ -938,6 +1005,13 @@ class MacOSBackend:
             raise RuntimeError("Timed out while starting direct volume-key input.")
         if failure:
             raise RuntimeError(failure[0])
+
+    def _queue_hubdeck_key(self, direction):
+        # Keep audio and HDMI queries out of the input tap's run loop.
+        try:
+            self.hubdeck_keys.put_nowait((time.monotonic(), direction))
+        except queue.Full:
+            pass  # Never replay a backlog of old knob turns.
 
     def unregister_volume_keys(self):
         if self._volume_run_loop:
@@ -1444,9 +1518,9 @@ class SmartThingsTVClient:
         )
         if method == "POST" and path.endswith("/commands") and not hdmi_tv_connected(self.cfg):
             raise RuntimeError("Bound TV is not connected by HDMI")
-        step_guard = getattr(self, "_volume_step_guard", None)
-        if method == "POST" and step_guard is not None and not step_guard():
-            raise RuntimeError("Volume key batch no longer belongs to the active connection")
+        volume_guard = getattr(self, "_volume_command_guard", None)
+        if method == "POST" and volume_guard is not None and not volume_guard():
+            raise RuntimeError("Volume change no longer belongs to the active connection")
         if method == "POST" and any(cmd.get("capability") == "refresh" for cmd in (payload or {}).get("commands", [])):
             guard = getattr(self, "_volume_refresh_guard", None)
             if not guard or not guard():
@@ -1860,7 +1934,7 @@ class SmartThingsTVClient:
             with self._lock:
                 if not current() or not hdmi_tv_connected(self.cfg):
                     return False
-                self._volume_step_guard = current
+                self._volume_command_guard = current
                 try:
                     self._ensure_command_budget(count)
                     self._send_volume_command(key, count)
@@ -1870,7 +1944,7 @@ class SmartThingsTVClient:
                     logger.warning("Volume key batch not confirmed; not replaying: %s", exc)
                     return False
                 finally:
-                    self._volume_step_guard = None
+                    self._volume_command_guard = None
             remaining -= count
         return True
 
@@ -1927,8 +2001,14 @@ class SmartThingsTVClient:
                 return None
 
     def set_volume(self, value):
+        return self.set_routed_volume(value, None)
+
+    def set_routed_volume(self, value, route_guard):
         with self._lock:
             try:
+                # Authentication and the shared client lock may delay an actual POST.
+                # Recheck the playback route in _api_request, including an OAuth retry.
+                self._volume_command_guard = route_guard
                 if not hdmi_tv_connected(self.cfg):
                     logger.info("Skipped TV volume: bound TV is not connected by HDMI")
                     return False
@@ -1948,6 +2028,8 @@ class SmartThingsTVClient:
             except Exception as exc:
                 logger.warning("SmartThings set volume failed: %r", exc)
                 return False
+            finally:
+                self._volume_command_guard = None
 
     def send(self, key):
         with self._lock:
@@ -2016,6 +2098,7 @@ class VolumeCoordinator:
         self._estimate_valid_until = 0.0
         self._buffer_start_volume = None
         self._buffer_deadline = 0.0
+        self._buffer_route_guard = None
         self._key_batch_limit = 0.0
         self._menu_dir = menu_dir
         self._menu_hdmi_connected = hdmi_tv_connected(cfg)
@@ -2139,16 +2222,37 @@ class VolumeCoordinator:
                 return
             # Absolute menu targets share the media-key buffer and its worker.
             # A new target replaces earlier unsent steps, including targets below 10.
-            notify = self._buffer_deadline == 0.0
-            self._relative_delta = None  # Explicit slider target supersedes any unsent steps.
-            self._buffer_start_volume = None
-            self._tv_volume = target
-            now = time.monotonic()
-            self._key_batch_limit = 0.0
-            self._buffer_deadline = now + self.SLIDER_BUFFER_SECONDS
-            self._estimate_valid_until = now + 2 * float(self.cfg["tv_volume_refresh_seconds"])
+            self._set_target_locked(target, None)
+
+    def _set_target_locked(self, target, route_guard):
+        notify = self._buffer_deadline == 0.0
+        self._buffer_route_guard = route_guard
+        self._relative_delta = self._buffer_start_volume = None
+        self._tv_volume = target
+        now = time.monotonic()
+        self._key_batch_limit = 0.0
+        self._buffer_deadline = now + self.SLIDER_BUFFER_SECONDS
+        self._estimate_valid_until = now + 2 * float(self.cfg["tv_volume_refresh_seconds"])
         if notify:
-            self._commands.put((epoch, "flush_volume"))
+            self._commands.put((self._epoch, "flush_volume"))
+
+    def control_center_target(self, target, route_guard):
+        # Core Audio cannot distinguish a driver reset to full scale from a
+        # slider edit during a Control Center click. Drop it before it can
+        # enter the shared write buffer or become the baseline for the next key.
+        if target == 100:
+            logger.info("Ignored Teams Control Center volume 100; use the TV menu or volume keys for maximum.")
+            return
+        if type(target) is not int or not 0 <= target < 100:
+            return
+        if (not callable(getattr(self.tv, "set_volume", None))
+                or getattr(self.tv, "authorization_required", lambda: False)()
+                or not hdmi_tv_connected(self.cfg) or not route_guard()):
+            return
+        with self._lock:
+            if self._menu_hdmi_connected and not self._stop.is_set():
+                self._set_target_locked(target, route_guard)
+                logger.info("Control Center slider released: requested TV volume=%d", target)
 
     def on_hdmi_disconnected(self):
         with self._lock:
@@ -2158,6 +2262,7 @@ class VolumeCoordinator:
             self._volume_as_of = max(time.time(), self._volume_as_of)
             self._volume_is_local = False
             self._inflight = self._relative_delta = None
+            self._buffer_route_guard = None
             self._feedback_state = ""
             self._feedback_due = 0.0
             self._last_accepted_volume = None
@@ -2184,7 +2289,7 @@ class VolumeCoordinator:
         self._publish_menu_status()
 
     def handle_key(
-        self, direction, system_is_max=False, system_is_adjustable=True
+        self, direction, system_is_max=False, system_is_adjustable=True, route_guard=None
     ):
         if not hdmi_tv_connected(self.cfg):
             self.on_hdmi_disconnected()
@@ -2196,10 +2301,12 @@ class VolumeCoordinator:
                 return False
             with self._lock:
                 if not self._has_key_baseline():
+                    self._buffer_route_guard = route_guard
                     self._queue_relative_locked(1)
                     return True
                 if self._tv_volume >= 100:
                     return True
+                self._buffer_route_guard = route_guard
                 notify = self._buffer_deadline == 0.0
                 if notify:
                     self._buffer_start_volume = self._tv_volume
@@ -2218,11 +2325,13 @@ class VolumeCoordinator:
         with self._lock:
             if not self._has_key_baseline():
                 if not system_is_adjustable or (self._relative_delta or 0) > 0:
+                    self._buffer_route_guard = route_guard
                     self._queue_relative_locked(-1)
                     return True
                 return False
             if self._tv_volume <= floor:
                 return False
+            self._buffer_route_guard = route_guard
             notify = self._buffer_deadline == 0.0
             if notify:
                 self._buffer_start_volume = self._tv_volume
@@ -2266,6 +2375,7 @@ class VolumeCoordinator:
                 if remaining <= 0:
                     target, start = self._tv_volume, self._buffer_start_volume
                     steps = self._relative_delta
+                    route_guard, self._buffer_route_guard = self._buffer_route_guard, None
                     self._relative_delta = self._buffer_start_volume = None
                     self._buffer_deadline = 0.0
                     self._key_batch_limit = 0.0
@@ -2279,6 +2389,9 @@ class VolumeCoordinator:
                 continue
 
             def current():
+                if route_guard is not None and not route_guard():
+                    logger.info("Skipped buffered TV volume change: Teams playback route changed")
+                    return False
                 if steps is not None:
                     self._poll_menu_request()  # A slider may supersede remaining chunks during I/O.
                 with self._lock:
@@ -2287,7 +2400,11 @@ class VolumeCoordinator:
 
             try:
                 if steps is None:
-                    success = current() and self.tv.set_volume(target)
+                    guarded_set = getattr(self.tv, "set_routed_volume", None)
+                    if route_guard is not None and callable(guarded_set):
+                        success = current() and guarded_set(target, route_guard)
+                    else:
+                        success = current() and self.tv.set_volume(target)
                 elif callable(getattr(self.tv, "send_volume_steps", None)):
                     success = self.tv.send_volume_steps(steps, current)
                 else:
@@ -2622,19 +2739,30 @@ class Controller:
             ).start()
 
     def _volume_output_state(self):
-        adjustable, is_max = self.backend.system_volume_state()
-        if adjustable:
-            return adjustable, is_max, False, None
-        output = self.backend.default_audio_output_info()
-        return (
-            adjustable,
-            is_max,
-            audio_output_matches(self.cfg["tv_audio_output_uid"], output["uid"]),
-            output,
-        )
+        return self.backend.output_route(self.cfg["tv_audio_output_uid"])
+
+    def _teams_route_current(self, route):
+        try:
+            output = self._volume_output_state()[3]
+            return bool(output and route and output.get("teams_route") == route)
+        except RuntimeError:
+            return False
+
+    def _poll_teams_slider(self, now):
+        slider = getattr(self.backend, "teams_slider", None)
+        if not slider or not slider.listening or not (route := slider.route):
+            return
+        try:
+            level = self.backend.teams_slider_level(route)
+        except RuntimeError:
+            level = None
+        target = slider.sample(route, level, now)
+        if target is not None:
+            self.volume.control_center_target(target, lambda: self._teams_route_current(route))
 
     def update_volume_health(self, force=False):
         details = {}
+        route = None
         if not self._hid_input_ready:
             state = "starting"
             if self._hid_input_error:
@@ -2660,6 +2788,12 @@ class Controller:
                 elif matches:
                     state = "ready"
                     message = f"TV volume is active for {output['name']}."
+                    route = output.get("teams_route")
+                    if route:
+                        message = f"Teams is playing through {output['name']}; TV volume keys are active."
+                        if (self.cfg["control_method"] == "smartthings"
+                                and self.backend.teams_slider.listening):
+                            message = f"Teams → {output['name']}: volume keys and Control Center slider (0–99%) active."
                     self._binding_notice_uid = ""
                 else:
                     state = "binding_required"
@@ -2670,6 +2804,9 @@ class Controller:
                         "current_audio_output": output["name"],
                         "current_audio_physical_uid": output["physical_uid"],
                     }
+        slider = getattr(self.backend, "teams_slider", None)
+        if slider:
+            slider.arm(route if self.cfg["control_method"] == "smartthings" else None)
         signature = (state, message, tuple(sorted(details.items())))
         if force or signature != self._volume_health_signature:
             self._volume_health_signature = signature
@@ -2687,9 +2824,12 @@ class Controller:
             name="QN990F-AudioBindingPrompt",
         ).start()
 
-    def handle_volume_key(self, direction):
+    def handle_volume_key(self, direction, *, hubdeck=False):
         if self.volume is None or not self.cfg["enable_volume_control"]:
             return False
+        slider = getattr(self.backend, "teams_slider", None)
+        if slider:
+            slider.cancel_key()
         output = None
         try:
             (
@@ -2704,10 +2844,20 @@ class Controller:
             return False
         routed = False
         if not system_is_adjustable and output_matches:
+            route = output.get("teams_route")
+            def still_routed():
+                if route:
+                    return self._teams_route_current(route)
+                try:
+                    adjustable, _, matches, current = self._volume_output_state()
+                    return bool(not adjustable and matches and not current.get("teams_route"))
+                except RuntimeError:
+                    return False
             routed = self.volume.handle_key(
                 direction,
                 system_is_max=system_is_max,
                 system_is_adjustable=False,
+                **({"route_guard": still_routed} if route or hubdeck else {}),
             )
         elif output is not None:
             self._report_binding_required(output)
@@ -2722,6 +2872,19 @@ class Controller:
             routed,
         )
         return routed
+
+    def process_hubdeck_keys(self):
+        keys = getattr(self.backend, "hubdeck_keys", None)
+        if keys is None:
+            return
+        for _ in range(8):
+            try:
+                at, direction = keys.get_nowait()
+            except queue.Empty:
+                break
+            if time.monotonic() - at < .75:
+                routed = self.handle_volume_key(direction, hubdeck=True)
+                logger.info("HubDeck knob: direction=%s routed_to_tv=%s", direction, routed)
 
     def is_off(self):
         with self._state_lock: return self.picture_off
@@ -3010,6 +3173,7 @@ class Controller:
     def monitor(self):
         interval = int(self.cfg["poll_interval_ms"])/1000.0
         threshold = max(0.0,float(self.cfg["idle_minutes"]))*60.0
+        next_slider_sample = 0.0
         while not self._stop.is_set():
             try:
                 now = time.monotonic()
@@ -3019,6 +3183,10 @@ class Controller:
                 if now - self._volume_health_checked >= 2.0:
                     self._volume_health_checked = now
                     self.update_volume_health()
+                if now >= next_slider_sample:
+                    next_slider_sample = now + .08
+                    self._poll_teams_slider(now)
+                self.process_hubdeck_keys()
                 for event in self.backend.poll_input_events():
                     self.handle_input(event)
                 if self._hdmi_connected is True:
