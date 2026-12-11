@@ -6,16 +6,7 @@ if not exist "%PYTHON%" (
     pause
     exit /b 1
 )
-"%PYTHON%" -B "%~dp0configure.py" preview
-if errorlevel 1 goto failed
-choice /c ARQ /m "Apply listed rotary mappings, Restore originals, or Quit"
-if errorlevel 3 exit /b 0
-if errorlevel 2 goto restore
-"%PYTHON%" -B "%~dp0configure.py" apply
-goto done
-:restore
-"%PYTHON%" -B "%~dp0configure.py" restore
-:done
+"%PYTHON%" -B "%~dp0configure.py" interactive
 if errorlevel 1 goto failed
 pause
 exit /b 0

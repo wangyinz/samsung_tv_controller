@@ -79,17 +79,43 @@ def save(path, data):
         Path(temp).unlink(missing_ok=True)
 
 
-def configure(api, backup, mode, profile=None):
+def rotary_id(label):
+    """HubDeck's editor numbers knobs from 1; its API numbers them from 0."""
+    label = label.strip().lower()
+    if label == "dial" or re.fullmatch(r"dial\.[1-9]\d*|(?:knobs|rollers)\.\d+", label):
+        return label
+    m = re.fullmatch(r"(knob|roller|dial)\s+([1-9]\d*)", label)
+    if m:
+        kind, index = m[1], int(m[2]) - 1
+        return ("dial" if not index else f"dial.{index}") if kind == "dial" else f"{kind}s.{index}"
+    raise ValueError("Choose a rotary control such as Knob 1, Dial, or Roller 1. Faders are not mapped.")
+
+
+def one_profile(summary, name_or_id=None):
+    key = name_or_id or summary.get("active")
+    matches = [p for p in summary["profiles"] if not p.get("draft") and key in (p["id"], p["name"])]
+    if not key or len(matches) != 1:
+        raise ValueError("No unique HubDeck profile selected; specify its ID with --profile")
+    return matches[0]
+
+
+def configure(api, backup, mode, profile=None, control=None):
     records = json.loads(backup.read_text(encoding="utf-8")) if backup.is_file() else {}
-    matched = 0
+    summary = api.request("profiles")
+    if control is not None:
+        control = rotary_id(control)
+    profiles = ([one_profile(summary, profile)] if profile or control else summary["profiles"])
     changed = 0
-    for item in api.request("profiles")["profiles"]:
+    for item in profiles:
         pid, name = item["id"], item["name"]
-        if item.get("draft") or (profile and profile not in (name, pid)):
+        if item.get("draft"):
             continue
-        matched += 1
         controls = api.profile(pid)["controls"]
+        if control and control not in controls:
+            raise ValueError(f"{name} / {control} has no binding. Assign Volume with target System in HubDeck first.")
         for ctl, current in controls.items():
+            if control and ctl != control:
+                continue
             stamp = pid + "/" + ctl
             record = records.get(stamp)
             if mode == "restore":
@@ -108,8 +134,16 @@ def configure(api, backup, mode, profile=None):
                 continue
             candidate = media_binding(ctl, current)
             if candidate is None:
+                if control:
+                    if current.get("action") == "core.hotkey" and all(
+                        (current.get("params") or {}).get(k) == v for k, v in
+                        (("clockwise", "VolumeUp"), ("counterClockwise", "VolumeDown"))
+                    ):
+                        print(f"{name} / {ctl}: already sends volume keys")
+                    else:
+                        print(f"{name} / {ctl}: not a system-volume rotary binding; left unchanged")
                 continue
-            if record and current != record["old"]:
+            if record and current != record["old"] and not control:
                 print(f"Preserved later edit: {name} / {ctl}")
                 continue
             print(f"{name} / {ctl}: {current['action']} -> VolumeUp / VolumeDown")
@@ -120,17 +154,34 @@ def configure(api, backup, mode, profile=None):
                 save(backup, records)  # Journal before changing the live binding.
                 api.set(pid, ctl, candidate)
             changed += 1
-    if profile and not matched:
-        raise ValueError("No matching HubDeck profile")
     print(f"{mode}: {changed} rotary binding(s)")
     return changed
 
 
+def interactive(api, backup):
+    summary = api.request("profiles")
+    active = one_profile(summary)
+    print(f"Active HubDeck profile: {active['name']}")
+    selection = input("Rotary control (e.g. Knob 1 or Dial), ALL for all profiles, or Return to quit: ").strip()
+    if not selection:
+        return
+    all_profiles = selection.upper() == "ALL"
+    profile, control = (None, None) if all_profiles else (active["id"], rotary_id(selection))
+    configure(api, backup, "preview", profile, control)
+    scope = "all profiles" if all_profiles else f"{active['name']} / {selection}"
+    action = input(f"{scope}: Apply, Restore originals, or Quit? [A/R/Q]: ").strip().lower()
+    if action in ("a", "r"):
+        configure(api, backup, "apply" if action == "a" else "restore", profile, control)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", nargs="?", choices=("preview", "apply", "restore"), default="preview")
+    parser.add_argument("mode", nargs="?", choices=("preview", "apply", "restore", "interactive"), default="preview")
     parser.add_argument("--profile", help="limit changes to this profile name or ID")
+    parser.add_argument("--control", help="only this rotary control, e.g. 'Knob 1' (default profile: active)")
     args = parser.parse_args()
+    if args.mode == "interactive" and (args.profile or args.control):
+        parser.error("interactive selects its own scope; use preview, apply or restore with these options")
     if sys.platform == "darwin":
         base = Path.home() / "Library/Application Support"
         hub, data = base / "dev.hubdeck.app", base / "QN990FController"
@@ -140,9 +191,13 @@ def main():
     else:
         parser.error("Supported on macOS and Windows")
     try:
-        configure(Profiles(hub), data / "hubdeck-rotary-backup.json", args.mode, args.profile)
-    except (OSError, KeyError, ValueError, http.client.HTTPException) as exc:
-        print(f"HubDeck setup: {exc}. Start HubDeck and try again.", file=sys.stderr)
+        api, backup = Profiles(hub), data / "hubdeck-rotary-backup.json"
+        if args.mode == "interactive":
+            interactive(api, backup)
+        else:
+            configure(api, backup, args.mode, args.profile, args.control)
+    except (OSError, KeyError, ValueError, EOFError, http.client.HTTPException) as exc:
+        print(f"HubDeck setup: {exc}", file=sys.stderr)
         return 1
     return 0
 

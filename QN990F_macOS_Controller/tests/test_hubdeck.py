@@ -23,7 +23,7 @@ class FakeProfiles:
 
     def request(self, path):
         assert path == "profiles"
-        return {"profiles": [{"id": "p", "name": "My deck"}]}
+        return {"active": "p", "profiles": [{"id": "p", "name": "My deck"}]}
 
     def profile(self, pid):
         return {"controls": copy.deepcopy(self.controls)}
@@ -34,6 +34,42 @@ class FakeProfiles:
 
 
 class HubDeckTests(unittest.TestCase):
+    def test_repairing_knob_one_only_changes_active_profile_and_keeps_new_restore_point(self):
+        original = {"action": "core.volume", "params": {"target": "system", "step": 2}}
+        api = FakeProfiles({"knobs.0": original, "knobs.1": original, "faders.4": original})
+        summary = {"active": "p", "profiles": [{"id": "other", "name": "Other"}, {"id": "p", "name": "Deck"}]}
+        def active_only(pid):
+            self.assertEqual(pid, "p")
+            return {"controls": copy.deepcopy(api.controls)}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(api, "request", return_value=summary), \
+                mock.patch.object(api, "profile", side_effect=active_only):
+            backup = Path(d) / "restore.json"
+            setup.configure(api, backup, "apply", control="Knob 1")
+            edited = dict(original, params={"target": "system", "step": 4}, look={"label": "Kitchen"})
+            api.controls["knobs.0"] = edited
+            setup.configure(api, backup, "apply", control="Knob 1")
+            self.assertEqual(api.controls["knobs.0"]["params"]["counterClockwise"], "VolumeDown")
+            setup.configure(api, backup, "restore", control="Knob 1")
+            self.assertEqual(api.controls["knobs.0"], edited)
+            self.assertEqual(api.writes, ["knobs.0"] * 3)
+            with self.assertRaisesRegex(ValueError, "Faders are not mapped"):
+                setup.configure(api, backup, "apply", control="Fader 5")
+            self.assertEqual(api.controls["faders.4"], original)
+
+    def test_interactive_keeps_previewed_profile_if_active_profile_changes(self):
+        original = {"action": "core.volume", "params": {"target": "system"}}
+        api = FakeProfiles({"knobs.0": original})
+        profiles = [{"id": "p", "name": "Deck"}, {"id": "q", "name": "Other"}]
+        def snapshot(pid):
+            self.assertEqual(pid, "p")
+            return {"controls": copy.deepcopy(api.controls)}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(api, "profile", side_effect=snapshot), \
+                mock.patch.object(api, "request", side_effect=[{"active": pid, "profiles": profiles}
+                                                              for pid in ("p", "q", "q")]), \
+                mock.patch("builtins.input", side_effect=["Knob 1", "A"]):
+            setup.interactive(api, Path(d) / "backup.json")
+            self.assertEqual(api.writes, ["knobs.0"])
+
     def test_migration_round_trip_only_rotary_master_bindings(self):
         vol = {"action": "core.volume", "params": {"target": "system"}}
         inputs = {"dial": {"action": "core.nowPlaying", "params": {"turn": "volume"},

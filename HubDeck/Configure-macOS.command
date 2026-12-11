@@ -6,9 +6,4 @@ if [[ ! -x "$python" ]]; then
   echo "Install Samsung TV Controller first, then start HubDeck."
   exit 1
 fi
-"$python" -B "$helper" preview
-read -r -p "Apply listed rotary mappings, Restore originals, or Quit? [a/r/Q]: " mode
-case "$mode" in
-  a|A) "$python" -B "$helper" apply ;;
-  r|R) "$python" -B "$helper" restore ;;
-esac
+"$python" -B "$helper" interactive
