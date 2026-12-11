@@ -663,6 +663,10 @@ $InstalledFileNames = @(
     "Uninstall-QN990FController.ps1",
     "README.txt"
 )
+$NativeHubDeckSource = Join-Path (Split-Path -Parent $PSScriptRoot) "HubDeck\native_turns.py"
+if (Test-Path -LiteralPath $NativeHubDeckSource -PathType Leaf) {
+    $InstalledFileNames += "hubdeck_native.py"
+}
 $BackupDir = Join-Path $AppDir ("install-backup-" + [Guid]::NewGuid().ToString("N"))
 $BackupStartupShortcut = Join-Path $BackupDir "StartupShortcut.lnk"
 $BackupStartMenuDir = Join-Path $BackupDir "StartMenu"
@@ -846,6 +850,9 @@ try {
         Write-Step "Copying controller files"
         Copy-Item $SourceControllerPath $ControllerPath -Force
         Copy-Item (Join-Path $PSScriptRoot "volume_readback.py") (Join-Path $AppDir "volume_readback.py") -Force
+        if (Test-Path -LiteralPath $NativeHubDeckSource -PathType Leaf) {
+            Copy-Item -LiteralPath $NativeHubDeckSource -Destination (Join-Path $AppDir "hubdeck_native.py") -Force
+        }
         Copy-Item (Join-Path $PSScriptRoot "Configure-QN990FController.ps1") (Join-Path $AppDir "Configure-QN990FController.ps1") -Force
         Copy-Item (Join-Path $PSScriptRoot "Rebind-HDMI.ps1") (Join-Path $AppDir "Rebind-HDMI.ps1") -Force
         Copy-Item (Join-Path $PSScriptRoot "Reauthorize-SmartThings.ps1") (Join-Path $AppDir "Reauthorize-SmartThings.ps1") -Force

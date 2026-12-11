@@ -6,7 +6,7 @@ if not exist "%PYTHON%" (
     pause
     exit /b 1
 )
-"%PYTHON%" -B "%~dp0configure.py" interactive
+"%PYTHON%" -B "%~dp0native_setup.py" interactive
 if errorlevel 1 goto failed
 pause
 exit /b 0

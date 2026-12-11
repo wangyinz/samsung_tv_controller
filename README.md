@@ -236,8 +236,10 @@ Press the configured hotkey to blank the picture:
 Afterward, press a non-modifier key, click a mouse button, or use the wheel to
 restore the picture. Modifier keys alone do not wake it.
 
-For a **Cooler Master MasterHUB with HubDeck**, see [setting up the volume dial](HubDeck/README.md).
-The dial must send volume-up/down keystrokes to use the same routing as the keyboard.
+For a **Cooler Master MasterHUB**, [enable native HubDeck observation](HubDeck/README.md)
+to keep the original Now Playing screen, track title, progress ring and press gestures.
+On macOS the controller can follow the stock volume dial. On Windows it can use an
+already unassigned knob; HubDeck retains control of its bound system-volume dial.
 
 Integrated volume control is optional during installation. Rerun the installer
 to enable or disable it; an upgrade keeps the current choice when the prompt is

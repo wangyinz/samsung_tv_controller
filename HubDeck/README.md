@@ -1,50 +1,43 @@
-# MasterHUB volume dial (HubDeck)
+# Use MasterHUB without changing HubDeck profiles
 
-HubDeck's **Volume** and **Now Playing → Volume** turn actions adjust the
-system mixer. A fixed-volume HDMI output on macOS has no such control; on
-Windows HubDeck can write the endpoint level even after sending a volume key.
-This integration assigns a single media key per detent. The controller then uses
-the same HDMI binding, volume batching and routing rules as for the keyboard.
+Install the updated Samsung TV Controller with integrated volume enabled. Run
+[Configure-macOS.command](Configure-macOS.command) or
+[Configure-Windows.cmd](Configure-Windows.cmd) and choose **Enable**. Setup only
+writes to the TV controller's data folder. Keep the original HubDeck running;
+you do not need a different HubDeck build, a plugin, or a new profile.
 
-1. Install the TV controller and enable integrated volume control. On macOS use
-   a version that includes `hubdeck_media.py` and grant the normal Input
-   Monitoring permission. Start HubDeck with the MasterHUB connected.
-2. On Windows, double-click [Configure-Windows.cmd](Configure-Windows.cmd).
-   On Mac, double-click [Configure-macOS.command](Configure-macOS.command).
-   Enter the rotary name shown in HubDeck (for example, **Knob 1**) to change
-   only that control in the displayed profile. Review the preview and choose
-   **Apply**. Enter **ALL** only if you want every eligible rotary across all
-   profiles. Changes take effect immediately and are local to each computer.
-3. Turn one detent. macOS routes that key to the bound fixed-volume TV (or a
-   verified Teams playback route). With headphones, the OS handles it instead.
-   On Windows, volume-up remains local until Windows reaches maximum; volume-down
-   follows the controller's existing TV floor and native fallback. Neither
-   platform copies the knob's startup position or a system percentage to the TV.
+| Platform | What turns the TV volume | What HubDeck does |
+| --- | --- | --- |
+| macOS | Turn a knob assigned to **Volume → System**, or the original **Now Playing** dial set to turn volume. On the confirmed TV output, a detent follows the same route as a keyboard volume key. | Keeps the track title, artwork, progress ring, tap, double tap and hold. With fixed-volume HDMI, HubDeck itself may still briefly show `unexpected volume value`; the TV command does not need that system volume reading. |
+| Windows | In the TV controller setup, enter an **already unassigned** knob (e.g. `Knob 1`). Its turns use the existing Windows volume ceiling, TV floor, native fallback and batching. | Keeps the Now Playing dial and every assignment. The native system-volume dial still changes the Windows mixer: HubDeck's [Windows volume action](https://github.com/Przemotar/hubdeck/blob/v0.2.5/app/src-tauri/src/engine/volume.rs) writes the endpoint directly, and its public API cannot cancel that write. Observing it as another TV input would double-handle the gesture. |
 
-The tool changes only rotary controls bound to system volume, including the
-default-player Now Playing dial. It preserves acceleration, push-to-mute or
-media play/pause, and separate hold/double-press bindings. For the latter dial
-it uses HubDeck's current album cover as the hotkey face; the native Now Playing
-track text and progress ring belong to the original action. Faders, app/mic
-volume, scroll/seek and player-specific bindings are left alone.
+On Windows, if the selected knob is bound in the active profile, nothing is
+forwarded. If no knob is available, keep using the keyboard or TV menu. Neither
+platform uses fader positions, press events, the initial knob position, or a
+system volume percentage to set TV volume. Existing media-key mappings are not
+processed twice.
 
-If you assign HubDeck's built-in **Volume → System** to a new knob, that knob
-still controls the system mixer. On a Mac with fixed-volume HDMI it may show
-`unexpected volume value`. Rerun setup for just that knob, or choose **Hotkey**
-in HubDeck and set clockwise to **VolumeUp**, counterclockwise to **VolumeDown**,
-and press to **VolumeMute**. A fader assigned to **System** selects an absolute
-system volume; it does not participate in the controller's relative TV-volume
-rules. No background process edits newly assigned controls.
+The observer reads the [HubDeck local API](https://github.com/Przemotar/hubdeck/blob/v0.2.5/docs/PLUGINS.md)
+and the active profile. It verifies the binding before and after a turn and
+discards old input across restarts, sleep and profile changes. No TV credentials
+are given to HubDeck. HubDeck 0.2.5 has one WebSocket recipient for public API
+events. The observer waits if another WebSocket client is already connected;
+ordinary HTTP clients and the HubDeck CLI use a different port. If another API
+client takes the recipient while the observer is running, it yields instead of
+repeatedly taking it back. After that client is finished, a HubDeck restart or
+disabling and re-enabling observation can resume delivery.
 
-With the controller's Python you can also run
-`configure.py apply --control "Knob 1" --profile "Profile name"`. Omit
-`--profile` to use the active profile. Replace `apply` with `preview` to
-inspect the binding or with `restore` to undo just that knob.
+Choose **Disable** in the same utility to stop observation. For a noninteractive
+setup use the controller's Python to run `native_setup.py enable` (Mac),
+`native_setup.py enable --control "Knob 1"` (Windows), `native_setup.py status`
+or `native_setup.py disable`.
 
-**Restore** reinstates originals saved in `hubdeck-rotary-backup.json` in the
-controller's per-user data folder. Bulk Apply and Restore preserve later manual
-edits. Explicitly applying to one knob that you have reassigned to system volume
-backs up that latest binding so a subsequent Restore returns to it.
-The setup only uses the [HubDeck local API](https://github.com/Przemotar/hubdeck/blob/v0.2.5/docs/PLUGINS.md);
-it does not need your TV credentials. Tested against the HubDeck 0.2.5 binding
-format. HubDeck must have permission to send shortcuts on macOS.
+## If you previously applied media-key mappings
+
+Native setup never overwrites existing assignments. To explicitly undo the old
+setup, use the controller's Python to run `configure.py restore`, or
+`configure.py restore --profile "Profile name" --control Dial` for one dial.
+Restore uses the backup in the TV controller's data folder and keeps subsequent
+manual edits and deletions. On Windows, the older opt-in media-key mapping is
+still available via `configure.py interactive` if you specifically want the
+large dial to follow the TV rules and accept changing its HubDeck action.

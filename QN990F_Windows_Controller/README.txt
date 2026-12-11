@@ -164,8 +164,9 @@ Automatic idle behavior:
 
 Volume keys:
     For a Cooler Master MasterHUB running HubDeck, run the repository's
-    HubDeck\Configure-Windows.cmd. Choose Apply to route rotary turns like the
-    keyboard instead of letting HubDeck write the Windows mixer directly.
+    HubDeck\Configure-Windows.cmd. Enable observation and select an already
+    unassigned knob. Only its turns use the keyboard routing rules; the stock
+    Now Playing dial, its screen, and all HubDeck bindings stay unchanged.
     Integrated volume control is optional during installation. Rerun
     INSTALL-ME.cmd to enable or disable it; press Enter to keep the current choice.
     Volume Up -> Windows volume until maximum, then TV volume.

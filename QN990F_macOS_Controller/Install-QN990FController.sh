@@ -214,6 +214,9 @@ cp "$SCRIPT_DIR/QN990FController.py" "$CONTROLLER"
 cp "$SCRIPT_DIR/volume_readback.py" "$APP_DIR/volume_readback.py"
 cp "$SCRIPT_DIR/teams_audio.py" "$APP_DIR/teams_audio.py"
 cp "$SCRIPT_DIR/hubdeck_media.py" "$APP_DIR/hubdeck_media.py"
+if [[ -f "$SCRIPT_DIR/../HubDeck/native_turns.py" ]]; then
+  cp "$SCRIPT_DIR/../HubDeck/native_turns.py" "$APP_DIR/hubdeck_native.py"
+fi
 cp "$SCRIPT_DIR/Configure.command" "$APP_DIR/Configure.command"
 cp "$SCRIPT_DIR/Reauthorize.command" "$APP_DIR/Reauthorize.command"
 cp "$SCRIPT_DIR/RepairInputMonitoring.command" "$APP_DIR/RepairInputMonitoring.command"

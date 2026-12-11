@@ -1081,13 +1081,16 @@ class GlobalVolumeHotkeys:
         self._worker = None
         self._next_route_log_at = 0.0
 
-    def install(self):
+    def start_audio_worker(self):
         self._worker = threading.Thread(target=self._run_audio,
                                         name="QN990F-VolumeAudio", daemon=True)
         self._worker.start()
         if not self._audio_ready.wait(5) or self._error is not None:
             self.close()
             raise RuntimeError("Volume audio worker unavailable") from self._error
+
+    def install(self):
+        self.start_audio_worker()
         self._thread = threading.Thread(target=self._run_hotkeys,
                                         name="QN990F-VolumeHotkeys", daemon=True)
         self._thread.start()
@@ -1109,7 +1112,14 @@ class GlobalVolumeHotkeys:
                 if self._stop.is_set():
                     break
                 try:
-                    self._route(direction, endpoint)
+                    if isinstance(direction, tuple):
+                        at, ticks = direction
+                        for _ in range(abs(ticks)):
+                            if self._stop.is_set() or time.monotonic() - at >= .75:
+                                break
+                            self._route("up" if ticks > 0 else "down", endpoint)
+                    else:
+                        self._route(direction, endpoint)
                 except Exception as exc:
                     logger.warning("Global volume-key routing failed: %r", exc)
         except Exception as exc:
@@ -1122,6 +1132,11 @@ class GlobalVolumeHotkeys:
                 if self._thread_id:
                     user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
                 self._audio_ready.set()
+
+    def submit_native_turn(self, at, control, ticks):
+        if not self._stop.is_set() and 0 < abs(ticks) <= 32 and self._commands.qsize() < 48:
+            self._commands.put((at, ticks))
+            logger.info("HubDeck unassigned rotary: %s ticks=%+d", control, ticks)
 
     def _route(self, direction, endpoint):
         at_max = direction == "up" and endpoint.is_max()
@@ -3635,11 +3650,39 @@ def remove_pid_file() -> None:
         pass
 
 
+def observe_native_hubdeck(volume_hook, controller, stop):
+    marker = APP_DIR / "hubdeck-native-turns.enabled"
+    while not stop.is_set() and not marker.is_file():
+        stop.wait(5)
+    if stop.is_set():
+        return
+    try:
+        from hubdeck_native import NativeTurns
+    except ImportError:
+        logger.warning("HubDeck native observer not installed; rerun HubDeck Native setup.")
+        return
+    audio = volume_hook
+    try:
+        if not isinstance(audio, GlobalVolumeHotkeys):
+            # Keyboard-hook fallback has no serial COM worker for external turns.
+            # Start just the audio worker; never register a second keyboard hook.
+            audio = GlobalVolumeHotkeys(lambda d, top: controller.handle_volume_key(d, top, wait_for_baseline=True))
+            audio.start_audio_worker()
+        hub = Path(os.environ["APPDATA"]) / "dev.hubdeck.app"
+        NativeTurns(hub, marker, audio.submit_native_turn, stop, logger).run()
+    except (OSError, RuntimeError) as exc:
+        logger.warning("HubDeck native observer unavailable: %s", exc)
+    finally:
+        if audio is not volume_hook:
+            audio.close()
+
+
 def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
     mutex = None
     controller = None
     input_window = None
     volume_hook = None
+    native_stop = threading.Event()
 
     try:
         mutex = acquire_single_instance()
@@ -3673,6 +3716,8 @@ def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
                 )
                 volume_hook.install()
 
+            threading.Thread(target=observe_native_hubdeck, args=(volume_hook, controller, native_stop),
+                             name="HubDeck-NativeTurns", daemon=True).start()
         monitor = threading.Thread(
             target=controller.monitor_loop,
             name="QN990F-Monitor",
@@ -3734,6 +3779,7 @@ def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
         )
         return 1
     finally:
+        native_stop.set()
         if volume_hook is not None:
             volume_hook.close()
         if controller is not None:

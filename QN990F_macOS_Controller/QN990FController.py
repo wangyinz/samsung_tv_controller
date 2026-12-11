@@ -1006,10 +1006,10 @@ class MacOSBackend:
         if failure:
             raise RuntimeError(failure[0])
 
-    def _queue_hubdeck_key(self, direction):
+    def _queue_hubdeck_key(self, direction, at=None):
         # Keep audio and HDMI queries out of the input tap's run loop.
         try:
-            self.hubdeck_keys.put_nowait((time.monotonic(), direction))
+            self.hubdeck_keys.put_nowait((time.monotonic() if at is None else at, direction))
         except queue.Full:
             pass  # Never replay a backlog of old knob turns.
 
@@ -2859,7 +2859,7 @@ class Controller:
                 system_is_adjustable=False,
                 **({"route_guard": still_routed} if route or hubdeck else {}),
             )
-        elif output is not None:
+        elif output is not None and not hubdeck:
             self._report_binding_required(output)
         self.update_volume_health()
         logger.info(
@@ -2885,6 +2885,25 @@ class Controller:
             if time.monotonic() - at < .75:
                 routed = self.handle_volume_key(direction, hubdeck=True)
                 logger.info("HubDeck knob: direction=%s routed_to_tv=%s", direction, routed)
+
+    def observe_native_hubdeck(self):
+        marker = APP_DIR / "hubdeck-native-turns.enabled"
+        while not self._stop.is_set():
+            if marker.is_file():
+                try:
+                    from hubdeck_native import NativeTurns
+                except ImportError:
+                    logger.warning("HubDeck native observer not installed; rerun HubDeck Native setup.")
+                    return
+                def deliver(at, control, ticks):
+                    if self._hdmi_connected is not True or self.is_off() or self._stop.is_set():
+                        return
+                    for _ in range(abs(ticks)):
+                        self.backend._queue_hubdeck_key("up" if ticks > 0 else "down", at)
+                    logger.info("HubDeck original binding: %s ticks=%+d", control, ticks)
+                NativeTurns(APP_DIR.parent / "dev.hubdeck.app", marker, deliver, self._stop, logger).run()
+                return
+            self._stop.wait(5)
 
     def is_off(self):
         with self._state_lock: return self.picture_off
@@ -3310,6 +3329,8 @@ def run_daemon(cfg):
             logger.warning("Could not identify the default audio output: %s", exc)
         ctrl = Controller(cfg, backend, volume_menu=True)
         ctrl.start_authorization_monitor()
+        if cfg["enable_volume_control"]:
+            threading.Thread(target=ctrl.observe_native_hubdeck, name="HubDeck-NativeTurns", daemon=True).start()
         hid_thread = threading.Thread(
             target=register_direct_hid_input,
             args=(backend, ctrl, stop),

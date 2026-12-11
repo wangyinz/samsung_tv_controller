@@ -223,8 +223,9 @@ After Picture Off:
     -> The picture is restored automatically.
 
 Volume keys:
-    For a Cooler Master MasterHUB running HubDeck, use the repository's
-    HubDeck/Configure-macOS.command to map rotary turns to volume keys.
+    For a Cooler Master MasterHUB, use HubDeck/Configure-macOS.command to
+    enable native turn observation. It keeps HubDeck's original assignments and
+    Now Playing display. Only stock system-volume turns can be routed to the TV.
     Integrated volume control is optional during installation. Rerun
     INSTALL.command to enable, disable, or bind it to a different TV output. The
     installer requires the configured TV to be selected as the current macOS sound output
