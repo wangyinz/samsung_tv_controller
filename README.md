@@ -236,7 +236,13 @@ Press the configured hotkey to blank the picture:
 Afterward, press a non-modifier key, click a mouse button, or use the wheel to
 restore the picture. Modifier keys alone do not wake it.
 
-For a **Cooler Master MasterHUB**, [enable native HubDeck observation](HubDeck/README.md)
+For a **Cooler Master MasterHUB**, [install the Samsung TV HubDeck plugin](HubDeck/SamsungTV/README.md)
+to assign independent picture, sound, input, navigation and playback controls to
+knobs and keys. The plugin uses the running controller and does not edit profiles.
+Hardware brightness and contrast depend on the TV's DDC/CI or UPnP support. The
+separate computer picture action adjusts the display output on this host only.
+
+You can also [enable native HubDeck observation](HubDeck/README.md)
 to keep the original Now Playing screen, track title, progress ring and press gestures.
 On macOS the controller can follow the stock volume dial. On Windows it can use an
 already unassigned knob; HubDeck retains control of its bound system-volume dial.

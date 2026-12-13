@@ -179,7 +179,7 @@ def _hdmi_edid(edid):
     return False
 
 
-def _online_display_ids():
+def _online_display_ids(with_ids=False):
     coregraphics = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
     coregraphics.CGGetOnlineDisplayList.argtypes = [c_uint32, POINTER(c_uint32), POINTER(c_uint32)]
     coregraphics.CGGetOnlineDisplayList.restype = c_int32
@@ -193,11 +193,12 @@ def _online_display_ids():
         fn = getattr(coregraphics, name)
         fn.argtypes = [c_uint32]
         fn.restype = c_uint32
-    return [(
+    identities = [(
         int(coregraphics.CGDisplayVendorNumber(display)),
         int(coregraphics.CGDisplayModelNumber(display)),
         int(coregraphics.CGDisplaySerialNumber(display)),
     ) for display in displays]
+    return list(zip(displays, identities)) if with_ids else identities
 
 
 def _active_native_hdmi_port(properties, ancestors, parent_connected):
@@ -1430,9 +1431,9 @@ class TVClient:
             except Exception: pass
         self._tv = None
 
-    def send(self, key):
+    def send(self, key, *, plugin_guard=None):
         with self._lock:
-            for attempt in range(2):
+            for attempt in range(1 if plugin_guard else 2):
                 try:
                     if not hdmi_tv_connected(self.cfg):
                         logger.info("Skipped %s: bound TV is not connected by HDMI", key)
@@ -1443,6 +1444,8 @@ class TVClient:
                         self._tv.open()
                     if not hdmi_tv_connected(self.cfg):
                         self._reset()
+                        return False
+                    if plugin_guard and not plugin_guard():
                         return False
                     self._tv.send_key(
                         key, key_press_delay=float(self.cfg["key_press_delay_seconds"])
@@ -1518,6 +1521,8 @@ class SmartThingsTVClient:
         )
         if method == "POST" and path.endswith("/commands") and not hdmi_tv_connected(self.cfg):
             raise RuntimeError("Bound TV is not connected by HDMI")
+        if method == "POST" and getattr(self, "_plugin_guard", None) and not self._plugin_guard():
+            raise RuntimeError("HubDeck gesture is no longer eligible")
         volume_guard = getattr(self, "_volume_command_guard", None)
         if method == "POST" and volume_guard is not None and not volume_guard():
             raise RuntimeError("Volume change no longer belongs to the active connection")
@@ -2351,6 +2356,15 @@ class VolumeCoordinator:
             self._key_batch_limit = now + self.MAX_KEY_BATCH_SECONDS
         self._buffer_deadline = min(now + self.BUFFER_SECONDS, self._key_batch_limit)
 
+    def plugin_steps(self, steps):
+        # An explicit TV dial is relative, independent of macOS output level.
+        with self._lock:
+            if (self._stop.is_set() or not self._menu_hdmi_connected or self._inflight
+                    or (self._buffer_deadline and self._relative_delta is None)):
+                return False
+            self._queue_relative_locked(steps)
+            return True
+
     def _queue_relative_locked(self, step):
         notify = self._buffer_deadline == 0.0
         self._relative_delta = (self._relative_delta or 0) + step
@@ -2602,8 +2616,25 @@ class VolumeCoordinator:
         self._publish_menu_status()
 
 
+def consume_plugin_reload(cfg):
+    """Keep a live Picture Off intent only for a deliberate, immediate plugin reload."""
+    marker = APP_DIR / "hubdeck-plugin-reload.json"
+    try:
+        raw = marker.read_bytes()
+        marker.unlink()
+        request = json.loads(raw)
+        prior = json.loads(STATUS_FILE.read_bytes())
+        return (0 <= time.time() - request["at"] < 25
+                and prior["pid"] == request["pid"]
+                and prior["state"] in ("picture_off", "stopped")
+                and cfg["tv_hdmi_edid_sha256"] == request["hdmi"]
+                and hdmi_tv_connected(cfg))
+    except (KeyError, OSError, ValueError, TypeError):
+        return False
+
+
 class Controller:
-    def __init__(self, cfg, backend, *, volume_menu=False):
+    def __init__(self, cfg, backend, *, volume_menu=False, resume_off=False):
         self.cfg = cfg
         self.backend = backend
         self.tv = make_tv_client(cfg)
@@ -2621,8 +2652,8 @@ class Controller:
         self._binding_notice_uid = ""
         self._volume_health_signature = None
         self._volume_health_checked = 0.0
-        self.picture_off = False
-        self.wake_not_before = 0.0
+        self.picture_off = resume_off
+        self.wake_not_before = time.monotonic() + cfg["wake_guard_ms"] / 1000 if resume_off else 0.0
         self.next_off_attempt = 0.0
         try:
             if REBIND_IDLE_GUARD_FILE.exists():
@@ -3184,8 +3215,11 @@ class Controller:
                          reason="bound_tv_hdmi_unavailable")
         else:
             logger.info("Bound TV HDMI connection restored")
-            write_status(running=True, state="awake",
-                         reason="bound_tv_hdmi_restored")
+            if self.is_off():
+                write_status(running=True, state="picture_off", reason="plugin_reload",
+                             picture_confirmation="unverified", off_retry_pending=False)
+            else:
+                write_status(running=True, state="awake", reason="bound_tv_hdmi_restored")
         self.update_volume_health(force=True)
         return connected
 
@@ -3309,6 +3343,7 @@ def register_direct_hid_input(
 def run_daemon(cfg):
     backend = MacOSBackend()
     ctrl = None
+    plugin = None
     lock = None
     hid_thread = None
     stop = threading.Event()
@@ -3327,8 +3362,15 @@ def run_daemon(cfg):
             )
         except RuntimeError as exc:
             logger.warning("Could not identify the default audio output: %s", exc)
-        ctrl = Controller(cfg, backend, volume_menu=True)
+        ctrl = Controller(cfg, backend, volume_menu=True, resume_off=consume_plugin_reload(cfg))
         ctrl.start_authorization_monitor()
+        if (APP_DIR / "hubdeck-plugin.enabled").is_file():
+            try:
+                from hubdeck_tv.bridge import start
+                plugin = start(ctrl, cfg, sys.modules[__name__], APP_DIR,
+                               lambda: hdmi_tv_connected(cfg), ctrl.is_off, ctrl._op_lock)
+            except Exception as exc:
+                logger.warning("HubDeck plugin bridge unavailable: %s", type(exc).__name__)
         if cfg["enable_volume_control"]:
             threading.Thread(target=ctrl.observe_native_hubdeck, name="HubDeck-NativeTurns", daemon=True).start()
         hid_thread = threading.Thread(
@@ -3338,11 +3380,11 @@ def run_daemon(cfg):
             name="QN990F-HIDStartup",
         )
         hid_thread.start()
-        threading.Thread(target=ctrl.monitor, daemon=True, name="QN990F-IdleMonitor").start()
         write_status(
-            running=True, state="awake", hotkey=cfg["hotkey"],
+            running=True, state="picture_off" if ctrl.is_off() else "awake", hotkey=cfg["hotkey"],
             control_method=cfg["control_method"],
         )
+        threading.Thread(target=ctrl.monitor, daemon=True, name="QN990F-IdleMonitor").start()
         while not stop.is_set():
             if backend.pump_events(0.10):
                 logger.info("Global hotkey received")
@@ -3357,6 +3399,8 @@ def run_daemon(cfg):
         if hid_thread:
             hid_thread.join(timeout=3.0)
         backend.unregister_volume_keys()
+        if plugin:
+            plugin.close()
         if ctrl: ctrl.stop()
         backend.unregister_hotkey()
         if lock:

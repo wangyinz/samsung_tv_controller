@@ -1,0 +1,257 @@
+"""Runs in the TV daemon. Only bounded, named actions cross the plugin boundary."""
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from urllib.parse import quote
+import uuid
+
+from .desktop import Desktop
+from .picture import hardware, Unsupported, UnknownWrite
+from .protocol import BUTTONS, MODES, ROCKER, fresh, read, validate, write
+
+KEYS = {"muteToggle": "KEY_MUTE", "menu": "KEY_MENU", "tools": "KEY_TOOLS",
+        "home": "KEY_HOME", "enter": "KEY_ENTER", "exit": "KEY_EXIT", "back": "KEY_RETURN",
+        "guide": "KEY_GUIDE", "info": "KEY_INFO", "list": "KEY_CH_LIST", "source": "KEY_SOURCE",
+        "up": "KEY_UP", "down": "KEY_DOWN", "left": "KEY_LEFT", "right": "KEY_RIGHT"}
+MEDIA = {"play": "KEY_PLAY", "pause": "KEY_PAUSE", "stop": "KEY_STOP", "previous": "KEY_REWIND",
+         "next": "KEY_FF", "rewind": "KEY_REWIND", "fastForward": "KEY_FF",
+         "channelUp": "KEY_CHUP", "channelDown": "KEY_CHDOWN"}
+CYCLES = {
+    "picture": ("samsungvd.pictureMode", "supportedPictureModes", "pictureMode", "setPictureMode"),
+    "sound": ("samsungvd.soundMode", "supportedSoundModes", "soundMode", "setSoundMode"),
+    "source": ("samsungvd.mediaInputSource", "supportedInputSourcesMap", "inputSource", "setInputSource"),
+}
+PAIRS = {"channel": ("channelDown", "channelUp"), "horizontal": ("left", "right"),
+         "vertical": ("down", "up"), "tracks": ("previous", "next"), "seek": ("rewind", "fastForward")}
+
+
+def feedback(text):
+    return {"caption": text}
+
+
+class Bridge:
+    def __init__(self, ctrl, cfg, api, root, connected, off, operation_lock):
+        self.ctrl, self.cfg, self.tv, self.api = ctrl, cfg, ctrl.tv, api
+        self.root, self.connected, self.off, self.lock = Path(root), connected, off, operation_lock
+        self.cloud = cfg["control_method"] == "smartthings"
+        self.session = uuid.uuid4().hex
+        self.desktop = Desktop(cfg, api)
+        self.choices = {}
+        self.last_id = None
+        self.last_stamp = 0.
+        self.request_version = None
+        self.end = threading.Event()
+        self.enabled = self.root / "hubdeck-plugin.enabled"
+        self.thread = threading.Thread(target=self.run, name="TV-HubDeck", daemon=True)
+
+    def alive(self):
+        return not self.end.is_set() and self.enabled.is_file()
+
+    def _cloud_path(self):
+        return "/devices/" + quote(self.cfg["smartthings_device_id"], safe="")
+
+    def _status(self):
+        with self.tv._lock:
+            raw = self.tv._run(api_request=("GET", self._cloud_path() + "/status", None), timeout=4)
+        return json.loads(raw)["components"]["main"]
+
+    def _command(self, cap, method, args, count, allowed):
+        if not 1 <= count <= 10:
+            raise ValueError("Invalid command count")
+        tv = self.tv
+        with tv._lock:
+            if not allowed():
+                raise RuntimeError("Connection changed")
+            tv._ensure_command_budget(count)
+            commands = [dict(component="main", capability=cap, command=method, arguments=args)
+                        for _ in range(count)]
+            tv._plugin_guard = allowed
+            try:
+                tv._command_times.extend([time.monotonic()] * count)
+                raw = tv._run(api_request=("POST", self._cloud_path() + "/commands",
+                                           {"commands": commands}), timeout=5)
+                return tv._command_receipt(raw, f"HubDeck {cap}.{method} x{count}", count)
+            finally:
+                tv._plugin_guard = None
+
+    def _remote(self, action, count, allowed):
+        if not self.cloud:
+            key = KEYS.get(action) or MEDIA.get(action)
+            if not key:
+                raise Unsupported("Requires SmartThings")
+            for _ in range(count):
+                if not allowed() or not self.tv.send(key, plugin_guard=allowed):
+                    raise UnknownWrite("TV did not confirm")
+            return "Sent"
+        if action in KEYS:
+            payload = {"x.com.samsung.tv.keyvalue": KEYS[action], "x.com.samsung.tv.keystatus": "pressAndRelease"}
+            return self._command("execute", "execute", [self.tv.REMOTE_RESOURCE, payload], count, allowed)
+        if action in ("mute", "unmute"):
+            return self._command("audioMute", action, [], 1, allowed)
+        if action in ("previous", "next"):
+            return self._command("mediaTrackControl", action + "Track", [], count, allowed)
+        if action in ("channelDown", "channelUp"):
+            return self._command("tvChannel", action, [], count, allowed)
+        if action in MEDIA:
+            return self._command("mediaPlayback", action, [], count, allowed)
+        raise Unsupported("Not available")
+
+    def _mode(self, context, control, ticks, allowed):
+        if not self.cloud:
+            raise Unsupported("Modes need SmartThings")
+        cap, choices, current, command = CYCLES[control]
+        status = self._status()
+        disabled = status.get("custom.disabledCapabilities", {}).get("disabledCapabilities", {}).get("value") or []
+        group = status.get(cap) or {}
+        options = group.get(choices, {}).get("value") or []
+        if not isinstance(options, list) or cap in disabled:
+            raise Unsupported("Mode unavailable")
+        values = {}
+        for item in options:
+            value = item.get("id") if isinstance(item, dict) else item
+            if isinstance(value, str) and 0 < len(value) <= 100:
+                values[value] = str(item.get("name") or value)[:40] if isinstance(item, dict) else value
+        if not values:
+            raise Unsupported("No modes reported")
+        items = list(values)
+        selected = group.get(current, {}).get("value")
+        token = (context, control)
+        prior, at = self.choices.get(token, (None, 0))
+        pending = prior in values and fresh(at, 8)
+        if ticks:
+            first = prior if pending else selected
+            index = items.index(first) if first in items else (-1 if ticks > 0 else 0)
+            pick = items[(index + ticks) % len(items)]
+            self.choices[token] = (pick, time.time())
+            return feedback(f"Press: {values[pick]}")
+        self.choices.pop(token, None)
+        if not pending:
+            return feedback(f"{MODES[control]}: {values.get(selected, 'turn to choose')}")
+        self._command(cap, command, [prior], 1, allowed)
+        return feedback(f"Sent: {values[prior]}")
+
+    def execute(self, job):
+        action, control, ticks, step = (job.get(k) for k in ("action", "control", "ticks", "step"))
+        context = job.get("context")
+        if (not validate(action, control, ticks, step) or not isinstance(context, str) or len(context) > 120
+                or not fresh(job.get("at"), 2)):
+            return feedback("Expired or invalid gesture")
+        if not self.alive() or not self.connected():
+            self.choices.clear()
+            return feedback("TV HDMI disconnected")
+        if action == "button" and control == "status":
+            return feedback("Picture Off active" if self.off() else "TV linked • " + self.cfg["control_method"])
+        if action == "button" and control in ("blank", "wake"):
+            if (control == "blank") == self.off():
+                return feedback("Already requested")
+            if self.lock.locked():
+                return feedback("TV busy")
+            ok = self.ctrl.blank("hubdeck") if control == "blank" else self.ctrl.wake("hubdeck", source="HubDeck")
+            return feedback(BUTTONS[control] + (" sent" if ok else " unavailable"))
+        if self.off():
+            return feedback("Restore picture first")
+
+        def allowed():
+            return self.alive() and fresh(job["at"], 7) and not self.off() and self.connected()
+
+        if not self.lock.acquire(blocking=False):
+            return feedback("TV busy")
+        try:
+            if not allowed():
+                return feedback("TV unavailable")
+            delta = min(32, max(-32, ticks * step))
+            if action == "picture":
+                return hardware(self.cfg, self.api, self.root, control, delta, allowed)
+            if action == "desktop" or control == "reset":
+                return self.desktop.apply(control, delta, allowed)
+            if action == "mode":
+                return self._mode(context, control, ticks, allowed)
+            if action == "rocker":
+                if not ticks:
+                    key = {"volume": "muteToggle", "channel": "list", "tracks": "pause",
+                           "seek": "play"}.get(control, "enter")
+                    self._remote(key, 1, allowed)
+                    return feedback(BUTTONS[key] + " sent")
+                if control == "volume":
+                    if not self.ctrl.volume or not self.ctrl.volume.plugin_steps(ticks):
+                        return feedback("TV volume busy")
+                    return feedback(f"TV volume {ticks:+d}")
+                key = PAIRS[control][int(ticks > 0)]
+                count = min(abs(ticks), 10)
+                self._remote(key, count, allowed)
+                return feedback(f"{ROCKER[control]} {count if ticks > 0 else -count:+d}")
+            self._remote(control, 1, allowed)
+            return feedback(BUTTONS[control] + " sent")
+        finally:
+            self.lock.release()
+
+    def poll(self):
+        request = self.root / "plugin-request.json"
+        stat = request.stat()
+        version = stat.st_ino, stat.st_mtime_ns
+        if version == self.request_version:
+            return
+        self.request_version = version
+        job = read(request)
+        rid = job.get("id")
+        if (job.get("session") != self.session or not isinstance(rid, str)
+                or not re.fullmatch("[0-9a-f]{32}", rid) or rid == self.last_id):
+            return
+        self.last_id = rid
+        try:
+            if not fresh(job.get("at"), 2) or job["at"] <= self.last_stamp:
+                result = feedback("Expired gesture")
+            else:
+                self.last_stamp = job["at"]
+                result = self.execute(job)
+        except Unsupported as exc:
+            result = feedback(str(exc)[:80])
+        except Exception as exc:
+            self.api.logger.warning("HubDeck action unconfirmed (%s); not replaying", type(exc).__name__)
+            result = feedback("TV did not confirm")
+        self.api.logger.info("HubDeck plugin: %s", result["caption"])
+        write(self.root / "plugin-result.json", dict(result, session=self.session, id=rid))
+
+    def run(self):
+        next_beat = 0.
+        path = self.root / "plugin-session.json"
+        try:
+            while not self.end.is_set():
+                if not self.enabled.is_file():
+                    if read(path).get("session") == self.session:
+                        path.unlink(missing_ok=True)
+                    self.choices.clear()
+                    self.session = uuid.uuid4().hex
+                    next_beat = 0.
+                    self.end.wait(2)
+                    continue
+                try:
+                    if time.monotonic() >= next_beat:
+                        write(path, dict(session=self.session, pid=os.getpid(), at=time.time()))
+                        next_beat = time.monotonic() + 4
+                    if (self.root / "plugin-request.json").is_file():
+                        self.poll()
+                except OSError:
+                    self.end.wait(1)
+                self.end.wait(.05)
+        finally:
+            if read(path).get("session") == self.session:
+                path.unlink(missing_ok=True)
+
+    def close(self):
+        self.end.set()
+        self.thread.join(2)
+        if self.desktop.base is not None and self.connected() and not self.thread.is_alive():
+            try:
+                self.desktop.apply("reset", 0, self.connected)
+            except Exception:
+                self.api.logger.warning("Could not restore computer picture on shutdown")
+
+
+def start(ctrl, config, api, root, connected, off, lock):
+    bridge = Bridge(ctrl, config, api, root, connected, off, lock)
+    bridge.thread.start()
+    return bridge

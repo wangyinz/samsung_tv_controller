@@ -1,5 +1,9 @@
 # Use MasterHUB without changing HubDeck profiles
 
+For individually assignable actions such as brightness, contrast and picture
+mode, see the [Samsung TV plugin](SamsungTV/README.md). The instructions below
+are for the optional observer of the original volume dial. The two can coexist.
+
 Install the updated Samsung TV Controller with integrated volume enabled. Run
 [Configure-macOS.command](Configure-macOS.command) or
 [Configure-Windows.cmd](Configure-Windows.cmd) and choose **Enable**. Setup only

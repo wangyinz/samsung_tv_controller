@@ -95,14 +95,34 @@ class TurnSession:
                 self.next_check = 0.
 
 
+def plugin_peer(port):
+    """Our named plugin does not consume HubDeck's single public 'api' recipient."""
+    root = (Path(os.environ.get("LOCALAPPDATA", "")) if sys.platform == "win32"
+            else Path.home() / "Library/Application Support") / "QN990FController"
+    try:
+        data = json.loads((root / "hubdeck-plugin-peer.json").read_text())
+        client, pid = data["client"], data["pid"]
+        if (data["server"] == port and type(client) is int and 0 < client < 65536
+                and type(pid) is int and pid > 0):
+            return client, pid
+    except (KeyError, OSError, ValueError, TypeError):
+        pass
+    return None, None
+
+
 def available_listener(port, client_port=None):
     # HubDeck 0.2.5 has a single WS recipient named "api". Do not take a
     # possibly occupied slot. When recovering, exclude only our own connection.
+    plugin_port, plugin_pid = plugin_peer(port)
     if sys.platform == "win32":
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        script = (f"$r=@(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort {int(port)} "
+        script = ("$pluginPort=0; "
+                  f"if ({plugin_port or 0} -and (Get-NetTCPConnection -LocalAddress 127.0.0.1 "
+                  f"-LocalPort {plugin_port or 0} -RemotePort {port} -OwningProcess {plugin_pid or 0} "
+                  f"-State Established -ErrorAction SilentlyContinue)) {{$pluginPort={plugin_port or 0}}}; "
+                  f"$r=@(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort {int(port)} "
                   "-ErrorAction SilentlyContinue); "
-                  "if ($r | Where-Object { $_.State -eq 'Established' -and "
+                  "if ($r | Where-Object { $_.State -eq 'Established' -and $_.RemotePort -ne $pluginPort -and "
                   f"$_.RemotePort -ne {int(client_port or 0)}" + " }) {exit 1}; "
                   "$l=@($r | Where-Object State -eq Listen); "
                   "if ($l.Count -eq 1 -and (Get-Process -Id $l[0].OwningProcess -ErrorAction SilentlyContinue).ProcessName "
@@ -118,20 +138,27 @@ def available_listener(port, client_port=None):
         # lsof lists the same connection from both the client and server ends.
         server, client = f"127.0.0.1:{port}", f"127.0.0.1:{client_port}"
         own = {f"{server}->{client}", f"{client}->{server}"}
-    name = command = ""
+    name = command = pid = ""
+    connections = set()
     listening = False
     for field in result.stdout.decode(errors="replace").splitlines():
-        if field.startswith("c"):
+        if field.startswith("p"):
+            pid = field[1:]
+        elif field.startswith("c"):
             command = field[1:].lower()
         elif field.startswith("f"):
             name = ""
         elif field.startswith("n"):
             name = field[1:]
-        elif field == "TST=ESTABLISHED" and name not in own:
-            return False
+        elif field == "TST=ESTABLISHED":
+            connections.add((pid, name))
         elif field == "TST=LISTEN" and command == "hubdeck":
             listening = True
-    return listening
+    if plugin_port:
+        client, server = f"127.0.0.1:{plugin_port}", f"127.0.0.1:{port}"
+        if (str(plugin_pid), f"{client}->{server}") in connections:
+            own.update((f"{client}->{server}", f"{server}->{client}"))
+    return listening and all(name in own for _, name in connections)
 
 
 class NativeTurns:

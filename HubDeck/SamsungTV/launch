@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+exec "$HOME/Library/Application Support/QN990FController/venv/bin/python" -E -s -B plugin.py

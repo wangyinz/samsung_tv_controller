@@ -227,14 +227,14 @@ class RenderingControlTests(unittest.TestCase):
 
 class WindowsDDCTests(unittest.TestCase):
     """Run the Windows handle ownership/targeting code with driver calls stubbed."""
-    def native_probe(self, *, source_changes=False, count=1, read_ok=True, maximum=100):
+    def native_probe(self, *, source_changes=False, count=1, read_ok=True, maximum=100, contrast=False):
         source = ROOT / "QN990F_Windows_Controller/QN990FController.py"
         nodes = ast.parse(source.read_text()).body
-        fn = next(n for n in nodes if getattr(n, "name", "") == "native_ddc_volume")
+        functions = [n for n in nodes if getattr(n, "name", "") in ("native_ddc_volume", "native_ddc_feature")]
         user, dx = Mock(), Mock()
-        pick = Mock(side_effect=["DISPLAY2", "DISPLAY3" if source_changes else "DISPLAY2"])
-        namespace = dict(ctypes=ctypes, wintypes=wintypes, bound_ddc_source=pick)
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), "exec"), namespace)
+        pick = Mock(side_effect=["DISPLAY2", "DISPLAY3" if source_changes else "DISPLAY2", "DISPLAY2", "DISPLAY2"])
+        namespace = dict(ctypes=ctypes, wintypes=wintypes, bound_ddc_source=pick, time=Mock())
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
         def enumerate_monitors(dc, area, visit, param):
             return visit(10, None, None, 0) and visit(20, None, None, 0)
         def info(handle, p):
@@ -249,8 +249,8 @@ class WindowsDDCTests(unittest.TestCase):
             p._obj.handle = 123
             return True
         def read(handle, code, kind, value, top):
-            self.assertEqual((handle, code), (123, 0x62))
-            value._obj.value, top._obj.value = 10, maximum
+            self.assertEqual((handle, code), (123, 0x12 if contrast else 0x62))
+            value._obj.value, top._obj.value = (12 if dx.SetVCPFeature.called else 10), maximum
             return read_ok
         user.EnumDisplayMonitors.side_effect = enumerate_monitors
         user.GetMonitorInfoW.side_effect = info
@@ -259,7 +259,13 @@ class WindowsDDCTests(unittest.TestCase):
         dx.GetVCPFeatureAndVCPFeatureReply.side_effect = read
         with patch.object(ctypes, "WinDLL", create=True, side_effect=[user, dx]), \
              patch.object(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, create=True):
-            if count != 1 or not read_ok or maximum != 100 or source_changes:
+            if contrast:
+                def adjust(current, top, setter, getter):
+                    self.assertEqual((current, top), (10, 50))
+                    setter(12)
+                    return getter()
+                self.assertEqual(namespace["native_ddc_feature"]({}, 0x12, adjust), 12)
+            elif count != 1 or not read_ok or maximum != 100 or source_changes:
                 with self.assertRaises(ValueError):
                     namespace["native_ddc_volume"]({})
             else:
@@ -268,7 +274,13 @@ class WindowsDDCTests(unittest.TestCase):
             dx.DestroyPhysicalMonitor.assert_called_once_with(123)
         else:
             dx.GetPhysicalMonitorsFromHMONITOR.assert_not_called()
-        dx.SetVCPFeature.assert_not_called()
+        if contrast:
+            dx.SetVCPFeature.assert_called_once_with(123, 0x12, 12)
+        else:
+            dx.SetVCPFeature.assert_not_called()
+
+    def test_contrast_read_write_and_confirmation_use_the_same_bound_handle(self):
+        self.native_probe(contrast=True, maximum=50)
 
     def test_bound_display_only_and_handle_cleanup(self):
         for args in ({}, {"source_changes": True}, {"count": 2}, {"read_ok": False}, {"maximum": 254}):

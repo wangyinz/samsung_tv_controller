@@ -163,6 +163,8 @@ Automatic idle behavior:
     The next qualifying keyboard/mouse input wakes it.
 
 Volume keys:
+    For assignable MasterHUB picture, mode and remote controls, see the
+    repository's HubDeck\SamsungTV\README.md and HubDeck\Install-TV-Plugin.cmd.
     For a Cooler Master MasterHUB running HubDeck, run the repository's
     HubDeck\Configure-Windows.cmd. Enable observation and select an already
     unassigned knob. Only its turns use the keyboard routing rules; the stock

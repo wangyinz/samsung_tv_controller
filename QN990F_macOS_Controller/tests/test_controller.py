@@ -1409,6 +1409,31 @@ class ControllerInputTests(unittest.TestCase):
         self.addCleanup(instance.stop)
         return instance, backend
 
+    def test_plugin_reload_keeps_off_intent_once_without_replaying_picture_keys(self):
+        cfg = controller_config("smartthings")
+        cfg["tv_hdmi_edid_sha256"] = "a" * 64
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(controller, "APP_DIR", Path(d)), \
+             mock.patch.object(controller, "STATUS_FILE", Path(d) / "status.json"):
+            marker = Path(d) / "hubdeck-plugin-reload.json"
+            controller.STATUS_FILE.write_text(json.dumps({"pid": 42, "state": "picture_off"}))
+            request = dict(pid=42, hdmi="a"*64, at=time.time())
+            for patch in ({"pid": 7}, {"at": time.time()-60}, {"hdmi": "b"*64}):
+                marker.write_text(json.dumps({**request, **patch}))
+                self.assertFalse(controller.consume_plugin_reload(cfg))
+                self.assertFalse(marker.exists())
+            marker.write_text(json.dumps(request))
+            resume = controller.consume_plugin_reload(cfg)
+            self.assertTrue(resume)
+            self.assertFalse(controller.consume_plugin_reload(cfg))
+            tv = RecordingTV()
+            with mock.patch.object(controller, "make_tv_client", return_value=tv):
+                ctrl = controller.Controller(cfg, FakeBackend(), resume_off=resume)
+            self.addCleanup(ctrl.stop)
+            ctrl.check_hdmi_connection()
+            self.assertTrue(ctrl.is_off())
+            self.assertEqual(tv.sent, [])
+            self.assertEqual(controller.write_status.call_args.kwargs["state"], "picture_off")
+
     def test_rebind_restart_defers_idle_off_until_input(self):
         with tempfile.TemporaryDirectory() as directory:
             guard = Path(directory) / "hdmi-rebind-no-idle-off"

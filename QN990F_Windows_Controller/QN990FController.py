@@ -314,6 +314,14 @@ def bound_ddc_source(config):
 
 
 def native_ddc_volume(config):
+    def volume(current, maximum, setter, getter):
+        if maximum != 100 or current > 100:
+            raise ValueError("No valid 0-100 DDC speaker volume")
+        return current
+    return native_ddc_feature(config, 0x62, volume)
+
+
+def native_ddc_feature(config, code, operation):
     """Run in a time-limited child; some monitor drivers can hang on VCP reads."""
     source = bound_ddc_source(config)
     class MonitorInfo(ctypes.Structure):
@@ -332,6 +340,7 @@ def native_ddc_volume(config):
     dx.GetPhysicalMonitorsFromHMONITOR.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(PhysicalMonitor)]
     dx.DestroyPhysicalMonitor.argtypes = [wintypes.HANDLE]
     dx.GetVCPFeatureAndVCPFeatureReply.argtypes = [wintypes.HANDLE, ctypes.c_ubyte, ref, ref, ref]
+    dx.SetVCPFeature.argtypes = [wintypes.HANDLE, ctypes.c_ubyte, wintypes.DWORD]
     monitors = []
     @callback_type
     def visit(handle, dc, rect, param):
@@ -348,11 +357,19 @@ def native_ddc_volume(config):
             or count.value != 1 or not dx.GetPhysicalMonitorsFromHMONITOR(monitors[0], 1, ctypes.byref(physical))):
         raise ValueError("No unique physical monitor handle")
     try:
-        if (not dx.GetVCPFeatureAndVCPFeatureReply(physical.handle, 0x62, None, ctypes.byref(current),
-                                                  ctypes.byref(maximum))
-                or maximum.value != 100 or current.value > 100 or bound_ddc_source(config) != source):
-            raise ValueError("No valid 0-100 DDC speaker volume")
-        return current.value
+        def get():
+            if (not dx.GetVCPFeatureAndVCPFeatureReply(physical.handle, code, None, ctypes.byref(current),
+                                                       ctypes.byref(maximum))
+                    or bound_ddc_source(config) != source):
+                raise ValueError("Bound DDC feature unavailable")
+            return current.value
+        def set_level(target):
+            if (bound_ddc_source(config) != source or not 0 <= target <= maximum.value
+                    or not dx.SetVCPFeature(physical.handle, code, target)):
+                raise ValueError("DDC feature not confirmed")
+            time.sleep(.08)
+        value = get()
+        return operation(value, maximum.value, set_level, get)
     finally:
         dx.DestroyPhysicalMonitor(physical.handle)
 
@@ -1788,7 +1805,7 @@ class TVClient:
         self._tv = None
         self._last_send_monotonic = 0.0
 
-    def send(self, key: str) -> bool:
+    def send(self, key: str, *, plugin_guard=None) -> bool:
         with self._lock:
             if not hdmi_target_connected(self.config):
                 logger.info("Blocked TV key %s: bound HDMI display is not active", key)
@@ -1810,7 +1827,7 @@ class TVClient:
                 )
                 self._reset()
 
-            for attempt in range(2):
+            for attempt in range(1 if plugin_guard else 2):
                 try:
                     if not hdmi_target_connected(self.config):
                         logger.info("TV key %s cancelled after HDMI disconnect", key)
@@ -1823,6 +1840,8 @@ class TVClient:
                     if not hdmi_target_connected(self.config):
                         logger.info("TV key %s cancelled after WebSocket setup: HDMI disconnected", key)
                         self._reset()
+                        return False
+                    if plugin_guard and not plugin_guard():
                         return False
                     self._tv.send_key(
                         key,
@@ -1903,6 +1922,8 @@ class SmartThingsTVClient:
         )
         if method == "POST" and not hdmi_target_connected(self.config):
             raise RuntimeError("Bound HDMI display is no longer active")
+        if method == "POST" and getattr(self, "_plugin_guard", None) and not self._plugin_guard():
+            raise RuntimeError("HubDeck gesture is no longer eligible")
         step_guard = getattr(self, "_volume_step_guard", None)
         if method == "POST" and step_guard is not None and not step_guard():
             raise RuntimeError("Volume key batch no longer belongs to the active connection")
@@ -2782,6 +2803,15 @@ class VolumeCoordinator:
         if not self._buffer_deadline or not self._key_batch_limit:
             self._key_batch_limit = now + self.MAX_KEY_BATCH_SECONDS
         self._buffer_deadline = min(now + self.BUFFER_SECONDS, self._key_batch_limit)
+
+    def plugin_steps(self, steps):
+        # Explicit TV volume, like the tray slider, not a Windows mixer adjustment.
+        with self._lock:
+            if (self._stop.is_set() or not self._menu_hdmi_connected or self._inflight
+                    or (self._buffer_deadline and self._relative_delta is None)):
+                return False
+            self._queue_relative_locked(steps)
+            return True
 
     def _queue_relative_locked(self, step):
         notify = self._buffer_deadline == 0.0
@@ -3680,6 +3710,7 @@ def observe_native_hubdeck(volume_hook, controller, stop):
 def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
     mutex = None
     controller = None
+    plugin = None
     input_window = None
     volume_hook = None
     native_stop = threading.Event()
@@ -3698,6 +3729,14 @@ def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
             # Wait for fresh local hardware input before any idle Picture Off.
             controller.next_off_attempt = float("inf")
         controller.start_authorization_monitor()
+        if (APP_DIR / "hubdeck-plugin.enabled").is_file():
+            try:
+                from hubdeck_tv.bridge import start
+                plugin = start(controller, config, sys.modules[__name__], APP_DIR,
+                               lambda: hdmi_target_connected(config), controller.is_picture_off,
+                               controller._operation_lock)
+            except Exception as exc:
+                logger.warning("HubDeck plugin bridge unavailable: %s", type(exc).__name__)
         input_window = RawInputWindow(config)
         input_window.create()
         if config["enable_volume_control"]:
@@ -3780,6 +3819,8 @@ def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
         return 1
     finally:
         native_stop.set()
+        if plugin:
+            plugin.close()
         if volume_hook is not None:
             volume_hook.close()
         if controller is not None:
@@ -3809,6 +3850,7 @@ def main() -> int:
     mode.add_argument("--list-hdmi-targets", action="store_true")
     mode.add_argument("--diagnose-hdmi-targets", action="store_true")
     mode.add_argument("--read-ddc-volume", action="store_true")
+    mode.add_argument("--plugin-ddc", nargs=2, help=argparse.SUPPRESS)
     mode.add_argument("--probe-volume", action="store_true",
                       help="Test all configured read paths; request one cloud refresh if stale (awake TV only)")
     mode.add_argument("--read-upnp-volume", action="store_true")
@@ -3849,6 +3891,15 @@ def main() -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         logger.exception("Configuration error")
         return 2
+
+    if args.plugin_ddc:
+        from hubdeck_tv.picture import windows_child
+        def allowed_ddc():
+            state = json.loads(STATUS_FILE.read_text(encoding="utf-8-sig"))
+            return (state.get("running") and state.get("state") == "awake"
+                    and (APP_DIR / "hubdeck-plugin.enabled").is_file()
+                    and hdmi_target_connected(config))
+        return windows_child(config, sys.modules[__name__], args.plugin_ddc[0], int(args.plugin_ddc[1]), allowed_ddc)
 
     if any((args.probe_volume, args.read_ddc_volume, args.read_upnp_volume, args.inspect_upnp, args.bind_volume_upnp)):
         from volume_readback import bind_upnp, probe_paths, upnp_volume

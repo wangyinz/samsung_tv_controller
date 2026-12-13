@@ -223,6 +223,8 @@ After Picture Off:
     -> The picture is restored automatically.
 
 Volume keys:
+    For assignable MasterHUB picture, mode and remote controls, see the
+    repository's HubDeck/SamsungTV/README.md and Install-TV-Plugin.command.
     For a Cooler Master MasterHUB, use HubDeck/Configure-macOS.command to
     enable native turn observation. It keeps HubDeck's original assignments and
     Now Playing display. Only stock system-volume turns can be routed to the TV.

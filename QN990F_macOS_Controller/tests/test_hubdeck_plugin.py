@@ -1,0 +1,237 @@
+"""Exercise both controller policies with real HubDeck messages and simulated TV transports."""
+import json
+import logging
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+from xml.etree import ElementTree as ET
+
+from test_volume_menu import ROOT, load_worker
+
+sys.path.insert(0, str(ROOT / "HubDeck"))
+sys.path.insert(0, str(ROOT / "QN990F_macOS_Controller"))
+import install_plugin
+import native_turns
+import volume_readback as vr
+from SamsungTV import bridge, desktop, picture, plugin, protocol
+
+
+def tick(action="picture", control="contrast", steps=1, ctx="knobs.1"):
+    return plugin.decode(dict(action=action, event="dialRotate" if steps else "keyDown", context=ctx,
+                              settings={"control": control}, ticks=steps))
+
+
+class PluginTests(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.root = Path(d.name)
+        self.cfg = {"control_method": "smartthings", "smartthings_device_id": "test-tv"}
+        self.ctrl = mock.Mock()
+        self.tv = self.ctrl.tv
+        self.tv._lock = threading.Lock()
+        self.tv.REMOTE_RESOURCE = "/sec/tv/remotecontrol"
+        self.tv._command_times = []
+        self.connected, self.off = True, False
+        self.api = SimpleNamespace(logger=logging.getLogger("hubdeck-plugin-test"))
+        self.adapter = bridge.Bridge(self.ctrl, self.cfg, self.api, self.root, lambda: self.connected,
+                                     lambda: self.off, threading.Lock())
+        self.adapter.enabled.touch()
+
+    def test_both_packages_use_controller_runtime_and_leave_profiles_untouched(self):
+        for windows in (False, True):
+            with self.subTest(windows=windows):
+                base = self.root / str(windows)
+                app, hub = base / "app", base / "HubDeck"
+                app.mkdir(parents=True)
+                (hub / "profiles").mkdir(parents=True)
+                (hub / "profiles/music.json").write_bytes(b'{"dial":"original"}')
+                (app / "QN990FController.py").write_text("from hubdeck_tv.bridge import start")
+                dest = install_plugin.install(app, hub, windows)
+                install_plugin.install(app, hub, windows)
+                m = json.loads((dest / "manifest.json").read_text())
+                self.assertEqual(m["id"], protocol.PLUGIN_ID)
+                self.assertEqual([x["id"] for x in m["actions"]], list(protocol.CATALOG))
+                self.assertFalse(any("slide" in x["inputs"] for x in m["actions"]))
+                self.assertTrue((dest / ("launch.cmd" if windows else "launch")).exists())
+                self.assertEqual((hub / "profiles/music.json").read_bytes(), b'{"dial":"original"}')
+                self.assertFalse((dest / "bridge.py").exists())
+                self.assertTrue((app / "hubdeck_tv/bridge.py").exists())
+
+    def test_separate_rotaries_and_cancelled_turn_is_never_a_press(self):
+        q = plugin.Gestures()
+        q.add(tick("picture", "brightness", 4, "knobs.0"))
+        q.add(tick("picture", "brightness", -1, "knobs.0"))
+        q.add(tick("picture", "contrast", 1))
+        q.add(tick("picture", "contrast", -1))
+        q.add(tick("mode", "picture", 1, "knobs.2"))
+        q.add(tick("mode", "picture", 0, "knobs.2"))
+        self.assertEqual([(x["context"],x["ticks"]) for x in q.items],
+                         [("knobs.0",3),("knobs.2",1),("knobs.2",0)])
+        for kind in ("willAppear","keyUp","willDisappear","slide"):
+            self.assertIsNone(plugin.decode(dict(event=kind, action="button", context="keys.0",
+                                                 settings={"control":"blank"},value=100)))
+        self.assertIsNone(tick("button","blank",3))
+        self.assertIsNone(tick("rocker","horizontal",1,"faders.4"))
+        self.assertIsNone(tick("button","KEY_POWER",0))
+
+    def test_real_mailbox_uses_live_connection_and_never_replays_or_leaks_credentials(self):
+        self.adapter.thread.start()
+        self.addCleanup(self.adapter.close)
+        for _ in range(100):
+            if (self.root / "plugin-session.json").exists():
+                break
+            time.sleep(.01)
+        job = tick("rocker","horizontal", -3)
+        response = plugin.request(self.root, job, threading.Event())
+        self.assertIn("Left / right", response["caption"])
+        self.tv._run.assert_called_once()
+        method, path, payload = self.tv._run.call_args.kwargs["api_request"]
+        self.assertEqual((method,path), ("POST","/devices/test-tv/commands"))
+        self.assertEqual(len(payload["commands"]),3)
+        self.assertEqual(payload["commands"][0]["arguments"][1]["x.com.samsung.tv.keyvalue"],"KEY_LEFT")
+        self.assertFalse(any("test-tv" in f.read_text() for f in self.root.glob("*.json")))
+        self.adapter.poll()
+        self.tv._run.assert_called_once()
+        self.assertIsNone(self.tv._plugin_guard)
+
+    def test_mismatched_session_expired_or_out_of_order_request_cannot_blank(self):
+        job = dict(tick("button","blank",0), id=uuid.uuid4().hex, session=self.adapter.session)
+        self.adapter.last_stamp = job["at"]
+        for patch in ({"session":"old"},{"at":time.time()-10},{"at":time.time()+100},{}):
+            protocol.write(self.root / "plugin-request.json",{**job,**patch})
+            self.adapter.poll()
+        self.ctrl.blank.assert_not_called()
+
+    def test_off_or_hdmi_lost_blocks_ordinary_gestures(self):
+        for hdmi, off in ((False,False),(True,True)):
+            self.connected, self.off = hdmi, off
+            self.adapter.execute(tick("mode","picture",1))
+            self.adapter.execute(tick("button","play",0))
+            self.adapter.execute(tick("rocker","volume",2))
+            self.adapter.execute(tick("picture","brightness",3))
+        self.tv._run.assert_not_called()
+        self.ctrl.volume.plugin_steps.assert_not_called()
+        self.ctrl.wake.assert_not_called()
+
+    def test_mode_preview_requires_press_and_revalidates_the_reported_list(self):
+        group = {"supportedPictureModes":{"value":["Entertain","Game","Graphic"]},
+                 "pictureMode":{"value":"Graphic"}}
+        posts = []
+        def cloud(*,api_request,timeout):
+            if api_request[0] == "GET":
+                return json.dumps({"components":{"main":{"samsungvd.pictureMode":group}}})
+            posts.append(api_request[2]["commands"][0])
+            return "{}"
+        self.tv._run.side_effect = cloud
+        self.assertIn("Entertain",self.adapter.execute(tick("mode","picture",1))["caption"])
+        self.assertFalse(posts)
+        group["supportedPictureModes"]["value"].remove("Entertain")
+        self.adapter.execute(tick("mode","picture",0))
+        self.assertFalse(posts)
+        self.adapter.execute(tick("mode","picture",1))
+        self.adapter.execute(tick("mode","picture",0))
+        self.adapter.execute(tick("mode","picture",0))
+        self.assertEqual([(x["command"], x["arguments"]) for x in posts],[("setPictureMode", ["Game"])])
+
+    def test_explicit_remote_dial_routes_relative_steps_to_each_platform_worker(self):
+        for platform in ("macOS","Windows"):
+            worker = load_worker(platform)
+            with mock.patch.object(threading.Thread, "start"):
+                v = worker({"tv_volume_refresh_seconds":30,"tv_volume_floor":10}, self.tv)
+            self.ctrl.volume = v
+            self.adapter.execute(tick("rocker","volume",-2))
+            self.assertEqual(v._relative_delta, -2)
+            self.assertEqual(v._commands.qsize(),1)
+            v._stop.set()
+            self.assertFalse(v.plugin_steps(1))
+
+    def test_lan_uses_the_live_websocket_without_creating_a_cloud_client(self):
+        self.adapter.cloud = False
+        self.adapter.execute(tick("button","home",0))
+        self.tv.send.assert_called_once_with("KEY_HOME",plugin_guard=mock.ANY)
+        self.tv._run.assert_not_called()
+
+    def test_named_plugin_does_not_block_original_volume_dial_or_allow_unrelated_clients(self):
+        data = (b"p15\nchubdeck\nf1\nn127.0.0.1:7000\nTST=LISTEN\n"
+                b"f2\nn127.0.0.1:7000->127.0.0.1:7001\nTST=ESTABLISHED\n"
+                b"p36\ncpython\nf3\nn127.0.0.1:7001->127.0.0.1:7000\nTST=ESTABLISHED\n")
+        with mock.patch.object(native_turns.sys,"platform","darwin"), \
+             mock.patch.object(native_turns.subprocess,"run",return_value=SimpleNamespace(returncode=0,stderr=b"",stdout=data)), \
+             mock.patch.object(native_turns,"plugin_peer",side_effect=[(7001,36),(7001,37)]):
+            self.assertTrue(native_turns.available_listener(7000))
+            self.assertFalse(native_turns.available_listener(7000))
+
+
+class PictureTests(unittest.TestCase):
+    def test_read_only_press_and_saturated_turns_never_write(self):
+        setter, getter = mock.Mock(), mock.Mock()
+        picture.adjust("Brightness",12,0,50,1,0,setter,getter,lambda: True)
+        picture.adjust("Brightness",50,0,50,1,4,setter,getter,lambda: True)
+        setter.assert_not_called()
+        getter.assert_not_called()
+        with self.assertRaises(RuntimeError):
+            picture.adjust("Contrast",12,0,50,1,1,setter,getter,lambda: False)
+        setter.assert_not_called()
+
+    def test_mismatched_ddc_readback_never_falls_through_after_a_write(self):
+        error = picture.UnknownWrite("no reply")
+        with mock.patch.object(picture.sys,"platform","darwin"), \
+             mock.patch.object(picture,"mac_ddc",side_effect=error), mock.patch.object(picture,"upnp") as fallback:
+            with self.assertRaises(picture.UnknownWrite):
+                picture.hardware({},None,None,"brightness",1,lambda: True)
+            fallback.assert_not_called()
+
+    def test_bound_upnp_device_advertises_supported_range_and_confirms_new_value(self):
+        root = ET.fromstring("""<root><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+          <manufacturer>Samsung</manufacturer><UDN>uuid:tv</UDN><serviceList><service>
+          <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+          <controlURL>/control</controlURL><SCPDURL>/supported</SCPDURL></service></serviceList></device></root>""")
+        schema = ET.fromstring("""<scpd><actionList><action><name>GetContrast</name></action>
+          <action><name>SetContrast</name></action></actionList><serviceStateTable><stateVariable>
+          <name>Contrast</name><allowedValueRange><minimum>0</minimum><maximum>50</maximum>
+          <step>2</step></allowedValueRange></stateVariable></serviceStateTable></scpd>""")
+        writes, current = [], [48]
+        def exchange(url,host,body=None,action=None):
+            if url.endswith("/desc"):return root
+            if url.endswith("/supported"):return schema
+            method = action.split("#")[-1]
+            if method=="SetContrast":
+                current[0]=int(ET.fromstring(body).findtext(".//DesiredContrast"))
+                writes.append(current[0])
+            return ET.fromstring(f'<s:Envelope xmlns:s="{vr.SOAP}"><s:Body><u:{method}Response xmlns:u="{vr.RC}1">'
+                                 f'<CurrentContrast>{current[0]}</CurrentContrast></u:{method}Response></s:Body></s:Envelope>')
+        cfg=dict(volume_upnp_ip="192.168.1.25", volume_upnp_description="http://192.168.1.25/desc",volume_upnp_udn="uuid:tv")
+        with mock.patch.object(vr,"xml_request",side_effect=exchange):
+            result=picture.upnp(cfg,"contrast",7,lambda:True)
+            self.assertEqual((result["value"],writes),(1,[50]))
+            cfg["volume_upnp_udn"]="uuid:other"
+            with self.assertRaises(picture.Unsupported):
+                picture.upnp(cfg,"contrast",-2,lambda:True)
+            self.assertEqual(writes,[50])
+
+    def test_software_picture_composes_then_restores_and_respects_external_changes(self):
+        ramp = SimpleNamespace(id=3)
+        base = [[0.,.32,.75,1.] for _ in range(3)]
+        current=[base]
+        ramp.read=lambda:current[0]
+        ramp.write=lambda value:current.__setitem__(0,value)
+        desk=desktop.Desktop({},None)
+        desk.open=lambda:ramp
+        desk.apply("brightness",-3,lambda: True)
+        desk.apply("contrast",4,lambda: True)
+        self.assertEqual(current[0],desktop.curve(base,dict(brightness=-3,contrast=4)))
+        desk.apply("reset",0,lambda: True)
+        self.assertEqual(current[0],base)
+        desk.apply("brightness",-3,lambda: True)
+        external = [[0.,.2,.4,.8] for _ in range(3)]
+        current[0]=external
+        with self.assertRaises(picture.Unsupported):
+            desk.apply("red",-1,lambda: True)
+        self.assertEqual(current[0],external)
