@@ -2088,6 +2088,7 @@ class VolumeCoordinator:
         self.cfg = cfg
         self.tv = tv
         self._lock = threading.Lock()
+        self._volume_ready = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._commands = queue.SimpleQueue()
         self._epoch = 0
@@ -2275,6 +2276,7 @@ class VolumeCoordinator:
             self._buffer_deadline = 0.0
             self._estimate_valid_until = 0.0
             self._menu_completed_id = self._menu_request_id
+            self._volume_ready.notify_all()
             while True:
                 try:
                     self._commands.get_nowait()
@@ -2357,13 +2359,31 @@ class VolumeCoordinator:
         self._buffer_deadline = min(now + self.BUFFER_SECONDS, self._key_batch_limit)
 
     def plugin_steps(self, steps):
-        # An explicit TV dial is relative, independent of macOS output level.
+        """Queue relative TV steps and return a marker for their readback."""
         with self._lock:
             if (self._stop.is_set() or not self._menu_hdmi_connected or self._inflight
                     or (self._buffer_deadline and self._relative_delta is None)):
-                return False
+                return None
             self._queue_relative_locked(steps)
-            return True
+            return self._epoch, self._volume_write_generation
+
+    def plugin_level_after(self, marker, timeout=1.2):
+        """Wait briefly for the existing readback path to confirm the level."""
+        epoch, generation = marker
+
+        def confirmed():
+            return (self._volume_write_generation > generation and not self._buffer_deadline
+                    and not self._inflight and not self._volume_is_local
+                    and type(self._tv_volume) is int and 0 <= self._tv_volume <= 100)
+
+        with self._volume_ready:
+            self._volume_ready.wait_for(
+                lambda: epoch != self._epoch or self._stop.is_set() or confirmed(),
+                timeout=timeout,
+            )
+            if epoch == self._epoch and not self._stop.is_set() and confirmed():
+                return self._tv_volume
+            return None
 
     def _queue_relative_locked(self, step):
         notify = self._buffer_deadline == 0.0
@@ -2460,6 +2480,7 @@ class VolumeCoordinator:
                 elif self._reader is not None:
                     self._feedback_due = time.monotonic() + self.FEEDBACK_SETTLE
                     self._feedback_state = "waiting"
+                self._volume_ready.notify_all()
             self._publish_menu_status()
             return
 
@@ -2583,6 +2604,7 @@ class VolumeCoordinator:
                 self._read_source = source
                 self._feedback_state = ""
                 self._estimate_valid_until = 0.0
+                self._volume_ready.notify_all()
                 if ticket is not None:
                     logger.info("Keyboard/slider volume feedback: level=%d source=%s", value, source)
                 if sync:
@@ -3432,10 +3454,12 @@ def run_daemon(cfg):
         if hid_thread:
             hid_thread.join(timeout=3.0)
         backend.unregister_volume_keys()
-        if console:
-            console.close()
-        if plugin:
-            plugin.close()
+        for name, service in (("controller console", console), ("HubDeck bridge", plugin)):
+            if service:
+                try:
+                    service.close()
+                except Exception:
+                    logger.exception("Could not close %s", name)
         if ctrl: ctrl.stop()
         backend.unregister_hotkey()
         if lock:

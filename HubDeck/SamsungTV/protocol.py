@@ -13,6 +13,7 @@ HARDWARE = {"brightness": "Brightness", "contrast": "Contrast", "sharpness": "Sh
             "red": "Red gain", "green": "Green gain", "blue": "Blue gain",
             "colorTemperature": "Color temperature", "blackRed": "Red black level",
             "blackGreen": "Green black level", "blackBlue": "Blue black level"}
+PICTURE_CLICK_FIELDS = ("clickControl", *(f"clickControl{n}" for n in range(2, len(HARDWARE))))
 DESKTOP = {"brightness": "Brightness", "contrast": "Contrast", "warmth": "Warmth",
            "gamma": "Midtones", "red": "Red", "green": "Green", "blue": "Blue"}
 MODES = {"picture": "Picture mode", "sound": "Sound mode", "source": "Input source"}
@@ -40,23 +41,29 @@ def manifest(windows):
     actions = []
     def add(key, title, description, icon):
         opts = CATALOG[key]
-        params = [{"key": "control", "label": "Control", "type": "select",
+        params = [{"key": "control", "label": "Control 1" if key == "picture" else "Control", "type": "select",
                    "default": next(iter(opts)), "options": [list(pair) for pair in opts.items()]}]
         if key == "picture":
-            params.append({"key": "target", "label": "If TV control is unavailable", "type": "select",
-                           "default": "auto", "options": [["auto", "Use computer if supported"], ["tv", "TV only"]]})
+            params.append({"key": "target", "label": "Picture control target", "type": "select",
+                           "default": "tv", "options": [["tv", "TV only (IP Remote, DDC or UPnP)"],
+                           ["ip", "IP Remote only"], ["auto", "TV with computer fallback"]]})
         if STEP_LIMIT[key] > 1:
             params.append({"key": "step", "label": "Step per tick", "type": "number",
                            "min": 1, "max": STEP_LIMIT[key], "default": 1})
+        if key == "picture":
+            options = [["none", "None"], *[list(pair) for pair in opts.items()]]
+            params.extend({"key": field, "label": f"Cycle {position}", "type": "select",
+                           "default": "none", "options": options}
+                          for position, field in enumerate(PICTURE_CLICK_FIELDS, start=2))
         actions.append(dict(id=key, name=title, description=description, icon=icon,
                             inputs=["press"] if key == "button" else ["turn", "press"], params=params))
-    add("picture", "TV picture", "Prefer IP Remote, then DDC or UPnP. Auto can use computer brightness, contrast or RGB. Press to read.", "sun")
-    add("desktop", "Computer picture", "Adjust this computer's HDMI output only. Press to read. Use Reset computer picture to undo.", "monitor")
-    add("mode", "TV mode & source", "Turn to preview the TV's choices. Press to apply the shown choice.", "settings")
-    add("ipMode", "Advanced TV modes", "Extra settings need IP Remote. Picture, sound and input use the same automatic routing as TV mode & source.", "settings")
-    add("rocker", "TV remote dial", "Turn for relative steps. Use Left / right on a TV settings slider; press for OK.", "volume-2")
-    add("button", "TV button", "Send one command through Samsung TV Controller.", "tv")
-    return dict(id=PLUGIN_ID, name="Samsung TV Controller", version="1.1.0",
+    add("picture", "Samsung TV Picture", "Press to read or cycle through the configured controls.", "sun")
+    add("desktop", "Samsung PC Picture", "Adjust this computer's HDMI output only. Press to read. Use Reset computer picture to undo.", "monitor")
+    add("mode", "Samsung TV Mode & Source", "Turn to preview the TV's choices. Press to apply the shown choice.", "settings")
+    add("ipMode", "Samsung TV Advanced Modes", "Extra settings need IP Remote. Picture, sound and input use the same automatic routing as Samsung TV Mode & Source.", "settings")
+    add("rocker", "Samsung TV Remote Dial", "Turn for relative steps. Use Left / right on a TV settings slider and press for OK.", "volume-2")
+    add("button", "Samsung TV Button", "Send one command through Samsung TV Controller.", "tv")
+    return dict(id=PLUGIN_ID, name="Samsung TV Controller", version="1.4.0",
                 command="cmd.exe /d /c launch.cmd" if windows else "./launch",
                 permissions=["files", "network"], actions=actions)
 
@@ -87,7 +94,8 @@ def write(path, data):
 
 
 def fresh(stamp, seconds):
-    return type(stamp) in (float, int) and 0 <= time.time() - stamp < seconds
+    # Two Windows Python processes can observe slightly different wall-clock ticks.
+    return type(stamp) in (float, int) and -.05 <= time.time() - stamp < seconds
 
 
 def validate(action, control, ticks, step):

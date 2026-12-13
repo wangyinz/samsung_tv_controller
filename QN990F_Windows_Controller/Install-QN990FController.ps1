@@ -664,6 +664,15 @@ $InstalledFileNames = @(
     "README.txt"
 )
 $NativeHubDeckSource = Join-Path (Split-Path -Parent $PSScriptRoot) "HubDeck\native_turns.py"
+$HubDeckSource = Split-Path -Parent $NativeHubDeckSource
+$HubDeckScrollDir = Join-Path $AppDir "hubdeck-scroll"
+$HubDeckScrollFiles = @("Reverse-Horizontal-Scroll.cmd", "reverse_horizontal_scroll.py", "configure.py")
+$HasHubDeckScroll = @($HubDeckScrollFiles | Where-Object {
+    -not (Test-Path -LiteralPath (Join-Path $HubDeckSource $_) -PathType Leaf)
+}).Count -eq 0
+if ($HasHubDeckScroll) {
+    $InstalledFileNames += @($HubDeckScrollFiles | ForEach-Object { Join-Path "hubdeck-scroll" $_ })
+}
 $IPRemoteSource = Join-Path (Split-Path -Parent $PSScriptRoot) "controller"
 $IPRemoteFiles = @()
 if (Test-Path -LiteralPath (Join-Path $IPRemoteSource "samsung_ip_remote.py") -PathType Leaf) {
@@ -684,6 +693,9 @@ $CandidateProcess = $null
 
 try {
     New-Item -ItemType Directory -Path $BackupDir | Out-Null
+    if ($HasHubDeckScroll) {
+        New-Item -ItemType Directory -Path (Join-Path $BackupDir "hubdeck-scroll") | Out-Null
+    }
     foreach ($FileName in $InstalledFileNames) {
         $InstalledFile = Join-Path $AppDir $FileName
         if (Test-Path $InstalledFile) {
@@ -862,6 +874,12 @@ try {
         if (Test-Path -LiteralPath $NativeHubDeckSource -PathType Leaf) {
             Copy-Item -LiteralPath $NativeHubDeckSource -Destination (Join-Path $AppDir "hubdeck_native.py") -Force
         }
+        if ($HasHubDeckScroll) {
+            New-Item -ItemType Directory -Force -Path $HubDeckScrollDir | Out-Null
+            foreach ($FileName in $HubDeckScrollFiles) {
+                Copy-Item -LiteralPath (Join-Path $HubDeckSource $FileName) -Destination $HubDeckScrollDir -Force
+            }
+        }
         Copy-Item (Join-Path $PSScriptRoot "Configure-QN990FController.ps1") (Join-Path $AppDir "Configure-QN990FController.ps1") -Force
         Copy-Item (Join-Path $PSScriptRoot "Rebind-HDMI.ps1") (Join-Path $AppDir "Rebind-HDMI.ps1") -Force
         Copy-Item (Join-Path $PSScriptRoot "Reauthorize-SmartThings.ps1") (Join-Path $AppDir "Reauthorize-SmartThings.ps1") -Force
@@ -897,6 +915,12 @@ try {
             -Target $PowerShellExe `
             -Arguments "-NoProfile -ExecutionPolicy Bypass -File `"$AppDir\Uninstall-QN990FController.ps1`"" `
             -WorkingDirectory $AppDir
+        if ($HasHubDeckScroll) {
+            New-Shortcut `
+                -Path (Join-Path $StartMenuDir "Reverse Roller 1 Horizontal Scroll.lnk") `
+                -Target (Join-Path $HubDeckScrollDir "Reverse-Horizontal-Scroll.cmd") `
+                -WorkingDirectory $HubDeckScrollDir
+        }
 
         $HubDeckInstaller = Join-Path (Split-Path -Parent $PSScriptRoot) "HubDeck\install_plugin.py"
         if (Test-Path -LiteralPath $HubDeckInstaller -PathType Leaf) {

@@ -40,7 +40,7 @@ class Bridge:
         self.session = uuid.uuid4().hex
         self.desktop = Desktop(cfg, api)
         self.choices = {}
-        self.last_id = None
+        self.last_ids = set()
         self.last_stamp = 0.
         self.request_version = None
         self.end = threading.Event()
@@ -144,13 +144,34 @@ class Bridge:
             result = self.ip.get(control, guard=allowed)
         return feedback(f"{IP_MODES[control]}: {result}")
 
+    def _ip_color_temperature(self, delta, allowed):
+        from samsung_ip_remote import InvalidValue, SETTINGS, Unavailable
+
+        try:
+            current = self.ip.get("colorTone", guard=allowed)
+        except InvalidValue as exc:
+            raise Unavailable("Color tone readback unavailable") from exc
+        if delta:
+            choices = SETTINGS["colorTone"].choices
+            if current not in choices:
+                raise Unsupported(f"Color temperature {current} · preset unavailable")
+            index = choices.index(current)
+            selected = choices[min(len(choices) - 1, max(0, index + delta))]
+            if selected != current:
+                current = self.ip.change("colorTone", value=selected, expected=current, guard=allowed)
+        return feedback(f"Color temperature {current} · IP")
+
     def _picture(self, control, delta, allowed, target):
+        if target == "ip" and not self.ip:
+            raise Unsupported("IP Remote unpaired • open TV controller settings")
         ip_error = None
         if self.ip:
             from samsung_ip_remote import SETTINGS, Unavailable, Rejected
-            if control in SETTINGS:
-                spec = SETTINGS[control]
+            if control in SETTINGS or control == "colorTemperature":
                 try:
+                    if control == "colorTemperature":
+                        return self._ip_color_temperature(delta, allowed)
+                    spec = SETTINGS[control]
                     level = (self.ip.change(control, delta=delta, guard=allowed) if delta
                              else self.ip.get(control, guard=allowed))
                     return {"caption": f"{HARDWARE[control]} {level} · IP",
@@ -162,22 +183,32 @@ class Bridge:
                     ip_error = str(exc)
                 except Unavailable as exc:
                     ip_error = str(exc)
+        if target == "ip":
+            raise Unsupported(f"IP Remote unavailable • {ip_error}" if ip_error
+                              else "Control unavailable via IP Remote")
         if control in ("color", "tint", "shadowDetail", "gammaBT1886"):
-            raise Unsupported(ip_error or "Requires IP Remote")
+            raise Unsupported(f"IP Remote unavailable • {ip_error}" if ip_error
+                              else "Pair IP Remote for this TV control")
         if not allowed():
             raise Unsupported("TV unavailable")
         try:
             return hardware(self.cfg, self.api, self.root, control, delta, allowed)
-        except Unsupported:
+        except Unsupported as exc:
             # hardware() only raises Unsupported before a write. An ambiguous
             # write/failed readback must never change a second target.
             if target != "auto" or control not in DESKTOP or not allowed():
+                if ip_error:
+                    raise Unsupported(f"IP Remote unavailable • {ip_error}") from exc
+                if not self.ip:
+                    raise Unsupported("TV control unavailable • pair IP Remote") from exc
                 raise
             return self.desktop.apply(control, delta, allowed)
 
     def _mode(self, context, control, ticks, allowed):
         # A selection belongs to the provider whose options were previewed.
         # Never reinterpret an index on the other provider mid-gesture.
+        self.choices = {key: preview for key, preview in self.choices.items()
+                        if fresh(preview[-1], 8)}
         local = ("ip", context, control)
         cloud = (context, control)
         pending_local = local in self.choices and fresh(self.choices[local][-1], 8)
@@ -228,6 +259,27 @@ class Bridge:
         self._command(cap, command, [prior], 1, allowed)
         return feedback(f"Sent: {values[prior]}")
 
+    def _volume_turn(self, ticks, allowed):
+        if not self.lock.acquire(blocking=False):
+            return feedback("TV busy")
+        try:
+            if not allowed():
+                return feedback("TV unavailable")
+            volume = self.ctrl.volume
+            marker = volume.plugin_steps(ticks) if volume else None
+        finally:
+            self.lock.release()
+        if not marker:
+            return feedback("TV volume busy")
+        # The volume reader also uses the operation lock to check eligibility.
+        # Leave it free while the existing volume worker completes the batch.
+        level = volume.plugin_level_after(marker) if isinstance(marker, tuple) else None
+        if not allowed():
+            return feedback("TV unavailable")
+        if type(level) is int and 0 <= level <= 100:
+            return feedback(f"TV volume {level}")
+        return feedback(f"TV volume {ticks:+d} • level unavailable")
+
     def execute(self, job):
         action, control, ticks, step = (job.get(k) for k in ("action", "control", "ticks", "step"))
         context = job.get("context")
@@ -254,6 +306,8 @@ class Bridge:
         def allowed():
             return self.alive() and fresh(job["at"], 7) and not self.off() and self.connected()
 
+        if action == "rocker" and control == "volume" and ticks:
+            return self._volume_turn(ticks, allowed)
         if not self.lock.acquire(blocking=False):
             return feedback("TV busy")
         try:
@@ -261,13 +315,18 @@ class Bridge:
                 return feedback("TV unavailable")
             delta = min(32, max(-32, ticks * step))
             if action == "picture":
-                target = job.get("target", "auto")
-                if target not in ("auto", "tv"):
+                target = job.get("target", "tv")
+                if target not in ("auto", "tv", "ip"):
                     return feedback("Invalid picture target")
                 return self._picture(control, delta, allowed, target)
             if action == "desktop" or control == "reset":
                 return self.desktop.apply(control, delta, allowed)
             if action in ("mode", "ipMode"):
+                view = job.get("view")
+                if isinstance(view, str) and re.fullmatch("[0-9a-f]{32}", view):
+                    # A profile may reuse the same physical control ID.
+                    # Apply previews made in this appearance of the control only.
+                    context = (context, view)
                 return self._mode(context, control, ticks, allowed)
             if action == "rocker":
                 if not ticks:
@@ -275,10 +334,6 @@ class Bridge:
                            "seek": "play"}.get(control, "enter")
                     self._remote(key, 1, allowed)
                     return feedback(BUTTONS[key] + " sent")
-                if control == "volume":
-                    if not self.ctrl.volume or not self.ctrl.volume.plugin_steps(ticks):
-                        return feedback("TV volume busy")
-                    return feedback(f"TV volume {ticks:+d}")
                 key = PAIRS[control][int(ticks > 0)]
                 count = min(abs(ticks), 10)
                 self._remote(key, count, allowed)
@@ -298,14 +353,16 @@ class Bridge:
         job = read(request)
         rid = job.get("id")
         if (job.get("session") != self.session or not isinstance(rid, str)
-                or not re.fullmatch("[0-9a-f]{32}", rid) or rid == self.last_id):
+                or not re.fullmatch("[0-9a-f]{32}", rid) or rid in self.last_ids):
             return
-        self.last_id = rid
         try:
-            if not fresh(job.get("at"), 2) or job["at"] <= self.last_stamp:
+            if not fresh(job.get("at"), 2) or job["at"] < self.last_stamp:
                 result = feedback("Expired gesture")
             else:
+                if job["at"] > self.last_stamp:
+                    self.last_ids.clear()
                 self.last_stamp = job["at"]
+                self.last_ids.add(rid)
                 result = self.execute(job)
         except Unsupported as exc:
             result = feedback(str(exc)[:80])
@@ -324,6 +381,8 @@ class Bridge:
                     if read(path).get("session") == self.session:
                         path.unlink(missing_ok=True)
                     self.choices.clear()
+                    self.last_ids.clear()
+                    self.last_stamp = 0.
                     self.session = uuid.uuid4().hex
                     next_beat = 0.
                     self.end.wait(2)

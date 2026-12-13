@@ -57,9 +57,15 @@ def private_ip(address):
 
 def binding_id(config):
     """Never let a previous local pairing silently follow a rebind or a different cloud TV."""
-    target = config.get("hdmi_target") or {}
-    physical = config.get("tv_hdmi_edid_sha256") or [
-        str(target.get(k, "")).casefold() for k in ("path", "manufacturer", "product")]
+    physical = config.get("tv_hdmi_edid_sha256")
+    if not physical:
+        target = config.get("hdmi_target")
+        if not isinstance(target, dict):
+            raise Unavailable("Bind the HDMI TV first")
+        fields = ("path", "manufacturer", "product")
+        if any(type(target.get(k)) not in (str, int) for k in fields):
+            raise Unavailable("Bind the HDMI TV first")
+        physical = [str(target[k]).casefold() for k in fields]
     if not physical or (isinstance(physical, list) and not all(physical)):
         raise Unavailable("Bind the HDMI TV first")
     address = config.get("smartthings_device_id") if config.get("control_method") == "smartthings" else config.get("tv_ip")

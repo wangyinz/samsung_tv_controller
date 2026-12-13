@@ -55,8 +55,10 @@ class Console:
         session = _read(self.path)
         try:
             address = session["address"]
-            if FAMILY == "AF_PIPE" and not address.startswith("\\\\.\\pipe\\"):
-                raise ValueError("Not a local pipe")
+            if not isinstance(address, str) or (
+                FAMILY == "AF_PIPE" and not address.startswith("\\\\.\\pipe\\")
+            ) or (FAMILY == "AF_UNIX" and not Path(address).is_absolute()):
+                raise ValueError("Not a local controller address")
             with Client(address, family=FAMILY, authkey=bytes.fromhex(session["key"])) as conn:
                 _send(conn, command)
                 reply = _receive(conn, 120)

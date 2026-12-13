@@ -42,6 +42,20 @@ setup use the controller's Python to run `native_setup.py enable` (Mac),
 `native_setup.py enable --control "Knob 1"` (Windows), `native_setup.py status`
 or `native_setup.py disable`.
 
+## Reverse horizontal scroll on Windows
+
+In HubDeck, assign **Scroll** to the Roller and choose **Horizontal**. Run
+**Reverse Roller 1 Horizontal Scroll** from the Samsung TV Picture Controller
+Start menu folder to switch the direction in the active profile. Run it again
+to switch back. If running from the repository, use
+[Reverse-Horizontal-Scroll.cmd](Reverse-Horizontal-Scroll.cmd). To select a
+different Roller from the command line, pass its name, such as `"Roller 2"`.
+
+HubDeck 0.2.5's native action uses the sign of **Lines per detent** to determine
+direction. The command changes that sign and keeps the same speed. Editing
+Lines per detent in HubDeck can restore the standard direction, so rerun the
+command if needed after changing the speed.
+
 ## If you previously applied media-key mappings
 
 Native setup never overwrites existing assignments. To explicitly undo the old

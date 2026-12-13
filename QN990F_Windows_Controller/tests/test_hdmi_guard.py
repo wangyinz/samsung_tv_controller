@@ -33,6 +33,22 @@ class HDMICommandGuardTests(unittest.TestCase):
         self.config = controller.DEFAULT_CONFIG.copy()
         self.config.update({"tv_ip": "192.0.2.1", "enable_volume_control": False})
 
+    def test_self_test_preserves_existing_daemon_status_and_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            status = Path(folder) / "status.json"
+            running = b'{"pid": 4321, "running": true, "state": "awake"}'
+            status.write_bytes(running)
+            with mock.patch.object(controller, "STATUS_FILE", status), \
+                 mock.patch.object(controller, "WindowsEndpointVolume") as endpoint, \
+                 mock.patch.object(controller.logger, "handle") as live_log, \
+                 mock.patch.object(controller, "make_tv_client") as real_client:
+                ok, message = controller.self_test_structures()
+            self.assertTrue(ok, message)
+            self.assertEqual(status.read_bytes(), running)
+            live_log.assert_not_called()
+            real_client.assert_not_called()
+            endpoint.return_value.close.assert_called_once_with()
+
     def test_rebind_restart_cli_disables_idle_until_fresh_input(self):
         fake_client = mock.Mock()
         with mock.patch.object(controller.sys, "argv", ["QN990FController.py", "--suppress-startup-idle"]), \
@@ -41,9 +57,23 @@ class HDMICommandGuardTests(unittest.TestCase):
              mock.patch.object(controller, "self_test_structures", return_value=(True, "ok")), \
              mock.patch.object(controller, "run_daemon", return_value=0) as run:
             self.assertEqual(controller.main(), 0)
-        run.assert_called_once_with(self.config, suppress_startup_idle=True)
+        run.assert_called_once_with(self.config, suppress_startup_idle=True, resume_picture_off=False)
         self.assertTrue(self.config["enable_idle_off"])
         fake_client.close.assert_called_once()
+
+    def test_graceful_upgrade_restores_off_intent_only_for_connected_hdmi(self):
+        for connected, resume, expected in ((True, True, "picture_off"),
+                                            (True, False, "awake"),
+                                            (False, True, "hdmi_disconnected")):
+            with self.subTest(connected=connected, resume=resume), \
+                 mock.patch.object(controller, "hdmi_target_connected", return_value=connected), \
+                 mock.patch.object(controller, "make_tv_client", return_value=mock.Mock()), \
+                 mock.patch.object(controller, "write_status") as status:
+                instance = controller.Controller(self.config, resume_picture_off=resume)
+                self.assertEqual(instance.is_picture_off(), connected and resume)
+                self.assertEqual(instance._check_hdmi_connection(0.0), connected)
+                status.assert_called_once_with(running=True, state=expected, hdmi_connected=connected)
+                instance.tv.send.assert_not_called()
 
     def test_missing_or_wrong_target_fails_closed(self):
         target = {"path": "monitor-instance#edid-hash", "manufacturer": 11596,

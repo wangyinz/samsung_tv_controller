@@ -405,10 +405,19 @@ logger.setLevel(logging.INFO)
 if not logger.handlers:
     handler = BoundedRotatingFileHandler(
         LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT,
-        encoding="utf-8", errors="backslashreplace",
+        encoding="utf-8", errors="backslashreplace", delay=True,
     )
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logger.addHandler(handler)
+
+
+def controller_logger(config):
+    if config.get("_self_test_hdmi") is _SELF_TEST_HDMI_SENTINEL:
+        probe_logger = logging.Logger("QN990FController.self_test")
+        probe_logger.addHandler(logging.NullHandler())
+        return probe_logger
+    return logger
+
 
 # ---------------- Win32 constants ----------------
 
@@ -809,6 +818,7 @@ def self_test_structures() -> tuple[bool, str]:
     """
     Catch ctypes layout and default input-policy regressions before install.
     """
+    probe = volume = None
     try:
         mouse = RAWMOUSE()
         mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_DOWN
@@ -827,24 +837,6 @@ def self_test_structures() -> tuple[bool, str]:
         size = ctypes.sizeof(RAWMOUSE)
         if size != 24:
             return False, f"Unexpected RAWMOUSE size {size}; expected 24"
-
-        probe_config = DEFAULT_CONFIG.copy()
-        probe_config["tv_ip"] = "127.0.0.1"
-        probe_config["_self_test_hdmi"] = _SELF_TEST_HDMI_SENTINEL
-        probe = Controller(probe_config)
-        probe._set_picture_off_state(True)
-        probe.handle_raw_input(
-            {"kind": "mouse_move", "device": "self-test", "dx": 1000, "dy": 1000}
-        )
-        if probe.pending_input_wake_at != 0.0 or probe.mouse_motion:
-            return False, "Default mouse-movement wake suppression failed"
-
-        probe.config["enable_mouse_move_wake"] = True
-        probe.handle_raw_input(
-            {"kind": "mouse_move", "device": "self-test", "dx": 1000, "dy": 1000}
-        )
-        if probe.pending_input_wake_at <= 0.0:
-            return False, "Opt-in mouse-movement wake self-test failed"
 
         class ProbeTV:
             def __init__(self):
@@ -868,7 +860,25 @@ def self_test_structures() -> tuple[bool, str]:
                 pass
 
         probe_tv = ProbeTV()
-        probe.tv = probe_tv
+        probe_config = DEFAULT_CONFIG.copy()
+        probe_config["tv_ip"] = "127.0.0.1"
+        probe_config["_self_test_hdmi"] = _SELF_TEST_HDMI_SENTINEL
+        probe_config["enable_volume_control"] = False
+        probe = Controller(probe_config, tv_client=probe_tv)
+        probe._set_picture_off_state(True)
+        probe.handle_raw_input(
+            {"kind": "mouse_move", "device": "self-test", "dx": 1000, "dy": 1000}
+        )
+        if probe.pending_input_wake_at != 0.0 or probe.mouse_motion:
+            return False, "Default mouse-movement wake suppression failed"
+
+        probe.config["enable_mouse_move_wake"] = True
+        probe.handle_raw_input(
+            {"kind": "mouse_move", "device": "self-test", "dx": 1000, "dy": 1000}
+        )
+        if probe.pending_input_wake_at <= 0.0:
+            return False, "Opt-in mouse-movement wake self-test failed"
+
         probe._set_picture_off_state(False)
         probe.handle_hotkey()
         probe.hotkey_input_suppress_until = 0.0
@@ -879,20 +889,15 @@ def self_test_structures() -> tuple[bool, str]:
         probe.handle_hotkey()
         if probe_tv.keys != ["KEY_PICTURE_OFF"] or probe.pending_input_wake_at != 0.0:
             return False, "Repeated Picture Off hotkey toggle protection failed"
-        volume = VolumeCoordinator(probe_config, probe_tv)
+        volume = VolumeCoordinator(probe_config, probe_tv, event_logger=controller_logger(probe_config))
         with volume._lock:
             volume._tv_volume = 11
         if not volume.handle_key("down") or volume.handle_key("down"):
-            volume.stop()
             return False, "TV volume-floor routing self-test failed"
         if not probe_tv.volume_set.wait(1.0) or probe_tv.set_volumes != [10]:
-            volume.stop()
             return False, "Explicit TV volume target self-test failed"
         if volume.handle_key("up", False) or not volume.handle_key("up", True):
-            volume.stop()
             return False, "System volume-maximum routing self-test failed"
-        volume.stop()
-        probe.stop()
 
         endpoint = WindowsEndpointVolume()
         try:
@@ -907,6 +912,11 @@ def self_test_structures() -> tuple[bool, str]:
         )
     except Exception as exc:
         return False, f"Controller self-test failed: {exc!r}"
+    finally:
+        if volume is not None:
+            volume.stop()
+        if probe is not None:
+            probe.stop()
 
 
 # ---------------- General helpers ----------------
@@ -2531,11 +2541,12 @@ class VolumeCoordinator:
     FEEDBACK_SETTLE = 0.5
     FEEDBACK_MIN_INTERVAL = 15.0
 
-    def __init__(self, config: dict, tv, menu_dir=None, *, reader=None):
+    def __init__(self, config: dict, tv, menu_dir=None, *, reader=None, event_logger=None):
         self._reader = reader
         self._read_source = ""
         self._last_accepted_volume = None
         self.config = config
+        self._logger = logger if event_logger is None else event_logger
         self.tv = tv
         self._lock = threading.Lock()
         self._baseline_ready = threading.Condition(self._lock)
@@ -2631,7 +2642,7 @@ class VolumeCoordinator:
                 os.replace(temporary, path)
                 self._menu_last_status = payload
             except OSError as exc:
-                logger.warning("Could not publish menu volume status: %s", exc)
+                self._logger.warning("Could not publish menu volume status: %s", exc)
 
     def _poll_menu_request(self):
         if self._menu_dir is None:
@@ -2805,13 +2816,31 @@ class VolumeCoordinator:
         self._buffer_deadline = min(now + self.BUFFER_SECONDS, self._key_batch_limit)
 
     def plugin_steps(self, steps):
-        # Explicit TV volume, like the tray slider, not a Windows mixer adjustment.
+        """Queue relative TV steps and return a marker for their readback."""
         with self._lock:
             if (self._stop.is_set() or not self._menu_hdmi_connected or self._inflight
                     or (self._buffer_deadline and self._relative_delta is None)):
-                return False
+                return None
             self._queue_relative_locked(steps)
-            return True
+            return self._connection_epoch, self._volume_write_generation
+
+    def plugin_level_after(self, marker, timeout=1.2):
+        """Wait briefly for the existing readback path to confirm the level."""
+        epoch, generation = marker
+
+        def confirmed():
+            return (self._volume_write_generation > generation and not self._buffer_deadline
+                    and not self._inflight and not self._volume_is_local
+                    and type(self._tv_volume) is int and 0 <= self._tv_volume <= 100)
+
+        with self._baseline_ready:
+            self._baseline_ready.wait_for(
+                lambda: epoch != self._connection_epoch or self._stop.is_set() or confirmed(),
+                timeout=timeout,
+            )
+            if epoch == self._connection_epoch and not self._stop.is_set() and confirmed():
+                return self._tv_volume
+            return None
 
     def _queue_relative_locked(self, step):
         notify = self._buffer_deadline == 0.0
@@ -2871,7 +2900,7 @@ class VolumeCoordinator:
                     key = "KEY_VOLUP" if steps > 0 else "KEY_VOLDOWN"
                     success = all(current() and self.tv.send(key) for _ in range(min(100, abs(steps))))
             except Exception as exc:
-                logger.warning("Volume write outcome unknown; not replaying: %s", exc)
+                self._logger.warning("Volume write outcome unknown; not replaying: %s", exc)
                 success = False
             with self._lock:
                 if epoch != self._connection_epoch:
@@ -2896,10 +2925,11 @@ class VolumeCoordinator:
                     self._feedback_state = ""
                     self._volume_is_local = False
                     self._last_accepted_volume = None
-                    logger.info("IP Remote confirmed TV volume: %d", verified_level)
+                    self._logger.info("IP Remote confirmed TV volume: %d", verified_level)
                 elif self._reader is not None:
                     self._feedback_due = time.monotonic() + self.FEEDBACK_SETTLE
                     self._feedback_state = "waiting"
+                self._baseline_ready.notify_all()
             self._publish_menu_status()
             return
 
@@ -2953,7 +2983,7 @@ class VolumeCoordinator:
                     confirmed = self._refresh_volume(demand or ticket is not None, ticket=ticket,
                                                      sync=(session, sync) if sync else None)
                 except Exception as exc:
-                    logger.warning("Volume readback failed: %s", type(exc).__name__)
+                    self._logger.warning("Volume readback failed: %s", type(exc).__name__)
                 if ticket is not None:
                     with self._lock:
                         self._feedback_not_before = time.monotonic() + self.FEEDBACK_MIN_INTERVAL
@@ -3015,7 +3045,7 @@ class VolumeCoordinator:
                 return
             if report is None:
                 if sync and sync[1] == "connect":
-                    logger.info("HDMI connection volume sync: no fresh report yet")
+                    self._logger.info("HDMI connection volume sync: no fresh report yet")
                 return False
             value, reported_at = report
             # A local read may start on the same clock tick as a write receipt;
@@ -3030,9 +3060,9 @@ class VolumeCoordinator:
                 self._estimate_valid_until = 0.0
                 self._baseline_ready.notify_all()
                 if ticket is not None:
-                    logger.info("Keyboard/slider volume feedback: level=%d source=%s", value, source)
+                    self._logger.info("Keyboard/slider volume feedback: level=%d source=%s", value, source)
                 if sync:
-                    logger.info("Volume sync (%s): level=%d source=%s", sync[1], value, source)
+                    self._logger.info("Volume sync (%s): level=%d source=%s", sync[1], value, source)
                 return True
             return False
 
@@ -3075,9 +3105,11 @@ class VolumeCoordinator:
 # ---------------- Controller state machine ----------------
 
 class Controller:
-    def __init__(self, config: dict, *, volume_menu=False):
+    def __init__(self, config: dict, *, volume_menu=False, resume_picture_off=False,
+                 tv_client=None):
         self.config = config
-        self.tv = make_tv_client(config)
+        self._logger = controller_logger(config)
+        self.tv = make_tv_client(config) if tv_client is None else tv_client
         self.volume = None
         self._operation_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -3086,7 +3118,7 @@ class Controller:
         self._auth_notice_sent = False
         self._auth_thread = None
 
-        self.picture_off = False
+        self.picture_off = resume_picture_off and hdmi_target_connected(config)
         self._hdmi_next_check = 0.0
         self._hdmi_last_connected = None
         self.wake_not_before = 0.0
@@ -3118,7 +3150,7 @@ class Controller:
                 if self.ip_remote:
                     volume_client = VolumeAdapter(self.tv, self.ip_remote, logger)
             except (ImportError, ValueError, OSError) as exc:
-                logger.warning("IP Remote unavailable (%s); using existing client", type(exc).__name__)
+                self._logger.warning("IP Remote unavailable (%s); using existing client", type(exc).__name__)
         if volume_menu:
             from volume_readback import VolumeReadback, helper_number
             child = [sys.executable, "-B", str(Path(__file__).resolve())]
@@ -3138,6 +3170,10 @@ class Controller:
             if config["enable_volume_control"] or volume_menu else None
         )
 
+    def _write_status(self, **state) -> None:
+        if self.config.get("_self_test_hdmi") is not _SELF_TEST_HDMI_SENTINEL:
+            write_status(**state)
+
     def start_authorization_monitor(self) -> None:
         if self.config["control_method"] != "smartthings":
             return
@@ -3153,8 +3189,8 @@ class Controller:
             if self._auth_notice_sent:
                 return
             self._auth_notice_sent = True
-        logger.error("SmartThings authorization requires interactive sign-in")
-        write_status(
+        self._logger.error("SmartThings authorization requires interactive sign-in")
+        self._write_status(
             running=True,
             state="authorization_required",
             last_action="smartthings_auth_failed",
@@ -3236,7 +3272,7 @@ class Controller:
                 if not hdmi_target_connected(self.config):
                     self._set_picture_off_state(False)
                     self._clear_pending_wake()
-                    write_status(running=True, state="hdmi_disconnected",
+                    self._write_status(running=True, state="hdmi_disconnected",
                                  hdmi_connected=False, last_action="blank_blocked")
                     return False
                 self.next_off_attempt = (
@@ -3255,7 +3291,7 @@ class Controller:
                     with self._state_lock:
                         self.off_retry_at = 0.0
                 if not self._report_auth_after_failure():
-                    write_status(
+                    self._write_status(
                         running=True,
                         state="error",
                         last_action="blank_failed",
@@ -3276,8 +3312,8 @@ class Controller:
             with self._state_lock:
                 self.off_retry_at = 0.0
 
-            logger.info("Picture Off request accepted (%s); physical panel unverified", reason)
-            write_status(
+            self._logger.info("Picture Off request accepted (%s); physical panel unverified", reason)
+            self._write_status(
                 running=True,
                 state="picture_off",
                 hdmi_connected=True,
@@ -3308,12 +3344,12 @@ class Controller:
                 if not hdmi_target_connected(self.config):
                     self._set_picture_off_state(False)
                     self._clear_pending_wake()
-                    write_status(running=True, state="hdmi_disconnected",
+                    self._write_status(running=True, state="hdmi_disconnected",
                                  hdmi_connected=False, last_action="wake_blocked")
                     return False
                 self.next_wake_attempt = now + 1.0
                 if not self._report_auth_after_failure():
-                    write_status(
+                    self._write_status(
                         running=True,
                         state="error",
                         last_action="wake_failed",
@@ -3329,16 +3365,16 @@ class Controller:
             self.next_wake_attempt = 0.0
 
             if source or device:
-                logger.info(
+                self._logger.info(
                     "Picture wake (%s) source=%s device=%s",
                     reason,
                     source or "<unknown>",
                     device or "<unknown>",
                 )
             else:
-                logger.info("Picture wake (%s)", reason)
+                self._logger.info("Picture wake (%s)", reason)
 
-            write_status(
+            self._write_status(
                 running=True,
                 state="awake",
                 hdmi_connected=True,
@@ -3366,10 +3402,10 @@ class Controller:
             self.mouse_motion.clear()
 
         if self.is_picture_off():
-            logger.info("Picture Off hotkey ignored: local off intent already active")
+            self._logger.info("Picture Off hotkey ignored: local off intent already active")
             return
 
-        logger.info(
+        self._logger.info(
             "WM_HOTKEY action; local_picture_off=%s",
             self.is_picture_off(),
         )
@@ -3384,7 +3420,7 @@ class Controller:
             due = self.off_retry_at > 0.0 and now >= self.off_retry_at
             token = self.off_retry_token
         if due:
-            logger.info("Retrying explicitly rejected Picture Off command")
+            self._logger.info("Retrying explicitly rejected Picture Off command")
             self.blank("hotkey_retry", force=True, retry_token=token)
 
     def _device_is_ignored(self, device: str) -> bool:
@@ -3406,7 +3442,7 @@ class Controller:
 
         with self._input_lock:
             if now < self.hotkey_input_suppress_until and source == "keyboard:vkey=0x50":
-                logger.info(
+                self._logger.info(
                     "Raw wake candidate suppressed by hotkey arbitration "
                     "source=%s device=%s",
                     source,
@@ -3419,7 +3455,7 @@ class Controller:
                 self.pending_input_wake_at = due
                 self.pending_input_source = source
                 self.pending_input_device = device
-                logger.info(
+                self._logger.info(
                     "Raw wake scheduled in %d ms source=%s device=%s",
                     int(delay * 1000),
                     source,
@@ -3441,12 +3477,12 @@ class Controller:
                 if self.next_off_attempt == float("inf") and \
                    hdmi_target_connected(self.config):
                     self.next_off_attempt = 0.0
-                    logger.info("Picture Off idle timer rearmed by hardware input")
+                    self._logger.info("Picture Off idle timer rearmed by hardware input")
                 with self._state_lock:
                     if self.off_retry_at > 0.0:
                         self.off_retry_at = 0.0
                         self.off_retry_token += 1
-                        logger.info("Cancelled rejected Picture Off retry after hardware input")
+                        self._logger.info("Cancelled rejected Picture Off retry after hardware input")
             return
 
         now = time.monotonic()
@@ -3455,7 +3491,7 @@ class Controller:
 
         device = str(event.get("device", "<unknown-device>"))
         if self._device_is_ignored(device):
-            logger.info(
+            self._logger.info(
                 "Ignored raw input from configured ignored device=%s kind=%s",
                 device,
                 event.get("kind"),
@@ -3539,7 +3575,7 @@ class Controller:
             try:
                 self._display_required_cache = display_is_explicitly_required()
             except Exception as exc:
-                logger.debug("Display-required query failed: %r", exc)
+                self._logger.debug("Display-required query failed: %r", exc)
                 self._display_required_cache = False
         return self._display_required_cache
 
@@ -3553,9 +3589,9 @@ class Controller:
             self.volume.on_hdmi_connected()
         if connected != self._hdmi_last_connected:
             self._hdmi_last_connected = connected
-            logger.info("Bound local HDMI display %s", "connected" if connected else "disconnected")
-            write_status(running=True,
-                         state="awake" if connected else "hdmi_disconnected",
+            self._logger.info("Bound local HDMI display %s", "connected" if connected else "disconnected")
+            self._write_status(running=True,
+                         state=self.picture_status(connected),
                          hdmi_connected=connected)
         if not connected:
             self.next_off_attempt = float("inf")
@@ -3568,8 +3604,13 @@ class Controller:
                 self.off_retry_token += 1
             self._clear_pending_wake()
             if was_off:
-                logger.info("Cleared local Picture Off intent after HDMI disconnect")
+                self._logger.info("Cleared local Picture Off intent after HDMI disconnect")
         return connected
+
+    def picture_status(self, connected):
+        if not connected:
+            return "hdmi_disconnected"
+        return "picture_off" if self.is_picture_off() else "awake"
 
     def monitor_loop(self) -> None:
         interval = int(self.config["poll_interval_ms"]) / 1000.0
@@ -3613,7 +3654,7 @@ class Controller:
                                 self.pending_input_device = ""
 
                     if suppressed:
-                        logger.info("Pending Raw Input wake cancelled by hotkey")
+                        self._logger.info("Pending Raw Input wake cancelled by hotkey")
                     elif due > 0.0:
                         self.wake(
                             "raw_input",
@@ -3638,12 +3679,12 @@ class Controller:
                             if not keep_display:
                                 self.blank("idle")
                             else:
-                                logger.debug(
+                                self._logger.debug(
                                     "Idle threshold reached but "
                                     "ES_DISPLAY_REQUIRED is active"
                                 )
             except Exception as exc:
-                logger.exception("Monitor loop error: %r", exc)
+                self._logger.exception("Monitor loop error: %r", exc)
 
             self._stop.wait(interval)
 
@@ -3732,7 +3773,8 @@ def observe_native_hubdeck(volume_hook, controller, stop):
             audio.close()
 
 
-def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
+def run_daemon(config: dict, *, suppress_startup_idle: bool = False,
+               resume_picture_off: bool = False) -> int:
     mutex = None
     controller = None
     plugin = None
@@ -3749,7 +3791,7 @@ def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
         write_status(running=True, state="starting", version="3.3")
         start_status_tray()
 
-        controller = Controller(config, volume_menu=True)
+        controller = Controller(config, volume_menu=True, resume_picture_off=resume_picture_off)
         if suppress_startup_idle:
             # Rebinding restarts the daemon after a potentially long absence.
             # Wait for fresh local hardware input before any idle Picture Off.
@@ -3813,7 +3855,7 @@ def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
         hdmi_connected = hdmi_target_connected(config)
         write_status(
             running=True,
-            state="awake" if hdmi_connected else "hdmi_disconnected",
+            state=controller.picture_status(hdmi_connected),
             hdmi_connected=hdmi_connected,
             version="3.3",
             hotkey=config["hotkey"],
@@ -3853,10 +3895,12 @@ def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
         return 1
     finally:
         native_stop.set()
-        if console:
-            console.close()
-        if plugin:
-            plugin.close()
+        for name, service in (("controller console", console), ("HubDeck bridge", plugin)):
+            if service:
+                try:
+                    service.close()
+                except Exception:
+                    logger.exception("Could not close %s", name)
         if volume_hook is not None:
             volume_hook.close()
         if controller is not None:
@@ -3894,6 +3938,7 @@ def main() -> int:
     mode.add_argument("--bind-volume-upnp", metavar="TV_IP", help="Confirm and save a LAN volume reader")
     parser.add_argument("--volume-description", metavar="URL", help="Device description URL for --inspect-upnp")
     parser.add_argument("--suppress-startup-idle", action="store_true")
+    parser.add_argument("--resume-picture-off", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if args.self_test:
@@ -4051,7 +4096,8 @@ def main() -> int:
         return 6
     logger.info(message)
 
-    return run_daemon(config, suppress_startup_idle=args.suppress_startup_idle)
+    return run_daemon(config, suppress_startup_idle=args.suppress_startup_idle,
+                      resume_picture_off=args.resume_picture_off)
 
 
 if __name__ == "__main__":

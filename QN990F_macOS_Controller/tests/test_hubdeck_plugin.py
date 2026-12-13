@@ -106,13 +106,25 @@ class PluginTests(unittest.TestCase):
         self.adapter.desktop = mock.Mock()
         self.adapter.desktop.apply.return_value = {"caption":"PC Contrast +2"}
         with mock.patch.object(bridge, "hardware", side_effect=picture.Unsupported("unavailable")):
-            self.assertEqual(self.adapter.execute(tick("picture","contrast",2))["caption"],"PC Contrast +2")
+            self.assertEqual(self.adapter.execute(dict(tick("picture","contrast",2), target="auto"))["caption"],"PC Contrast +2")
             self.assertEqual(self.adapter.desktop.apply.call_args.args[:2], ("contrast",2))
             with self.assertRaises(picture.Unsupported):
-                self.adapter.execute(dict(tick(), target="tv"))
+                self.adapter.execute(tick())
             with self.assertRaises(picture.Unsupported):
                 self.adapter.execute(tick("picture","sharpness",1))
             self.adapter.desktop.apply.assert_called_once()
+
+    def test_ip_only_reports_pairing_or_connection_failure_without_fallback(self):
+        job = dict(tick(), target="ip")
+        with mock.patch.object(bridge, "hardware") as hw, mock.patch.object(self.adapter.desktop,"apply") as pc:
+            with self.assertRaisesRegex(picture.Unsupported, "IP Remote unpaired"):
+                self.adapter.execute(job)
+            self.ctrl.ip_remote = mock.Mock()
+            self.ctrl.ip_remote.change.side_effect = ip.Offline("offline")
+            with self.assertRaisesRegex(picture.Unsupported, "IP Remote unavailable"):
+                self.adapter.execute(job)
+            hw.assert_not_called()
+            pc.assert_not_called()
 
     def test_picture_writes_are_never_replayed_after_ambiguous_outcome_or_loss_of_hdmi(self):
         self.ctrl.ip_remote = mock.Mock()
@@ -209,6 +221,8 @@ class PluginTests(unittest.TestCase):
                 m = json.loads((dest / "manifest.json").read_text())
                 self.assertEqual(m["id"], protocol.PLUGIN_ID)
                 self.assertEqual([x["id"] for x in m["actions"]], list(protocol.CATALOG))
+                self.assertTrue(all(x["name"].startswith("Samsung ") for x in m["actions"]))
+                self.assertEqual(m["actions"][0]["params"][1]["default"], "tv")
                 self.assertFalse(any("slide" in x["inputs"] for x in m["actions"]))
                 self.assertTrue((dest / ("launch.cmd" if windows else "launch")).exists())
                 self.assertEqual((hub / "profiles/music.json").read_bytes(), b'{"dial":"original"}')
@@ -232,6 +246,14 @@ class PluginTests(unittest.TestCase):
         self.assertIsNone(tick("rocker","horizontal",1,"faders.4"))
         self.assertIsNone(tick("button","KEY_POWER",0))
 
+    def test_disappearing_control_drops_its_queued_turns_and_presses(self):
+        q = plugin.Gestures()
+        q.add(tick("mode", "picture", 1, "knobs.0"))
+        q.add(tick("picture", "contrast", 1, "knobs.1"))
+        q.add(tick("mode", "picture", 0, "knobs.0"))
+        q.discard("knobs.0")
+        self.assertEqual([job["context"] for job in q.items], ["knobs.1"])
+
     def test_real_mailbox_uses_live_connection_and_never_replays_or_leaks_credentials(self):
         self.adapter.thread.start()
         self.addCleanup(self.adapter.close)
@@ -254,11 +276,167 @@ class PluginTests(unittest.TestCase):
 
     def test_mismatched_session_expired_or_out_of_order_request_cannot_blank(self):
         job = dict(tick("button","blank",0), id=uuid.uuid4().hex, session=self.adapter.session)
-        self.adapter.last_stamp = job["at"]
+        self.adapter.last_stamp = job["at"] + .01
         for patch in ({"session":"old"},{"at":time.time()-10},{"at":time.time()+100},{}):
             protocol.write(self.root / "plugin-request.json",{**job,**patch})
             self.adapter.poll()
         self.ctrl.blank.assert_not_called()
+
+    def test_press_and_hold_turn_can_share_one_clock_tick_without_replay(self):
+        press = tick("picture", "brightness", 0, "knobs.0:hold")
+        turn = tick("picture", "brightness", 1, "knobs.0:hold")
+        self.assertIsNotNone(turn)
+        stamp = time.time() + .01
+        requests = [dict(job, at=stamp, session=self.adapter.session, id=uuid.uuid4().hex)
+                    for job in (press, turn)]
+        with mock.patch.object(self.adapter, "execute", return_value={"caption": "Brightness 21 · IP"}) as execute:
+            for job in (*requests, *requests):
+                protocol.write(self.root / "plugin-request.json", job)
+                self.adapter.poll()
+        self.assertEqual([call.args[0]["ticks"] for call in execute.call_args_list], [0, 1])
+
+    def test_picture_feedback_uses_the_hardware_number_instead_of_a_percentage(self):
+        job = tick("picture", "brightness", 1, "knobs.0")
+        self.assertEqual(plugin.feedback_message(job, {"caption": "Brightness 21 · IP", "value": .42}),
+                         {"event": "showFeedback", "caption": "Brightness 21 · IP"})
+
+    def test_picture_click_switches_which_setting_a_later_turn_adjusts(self):
+        clicks = plugin.PictureClicks()
+        settings = {"control": "brightness", "clickControl": "contrast", "target": "ip", "step": 2}
+
+        def job(kind, context="knobs.0", params=settings):
+            event = dict(event=kind, context=context, action="picture", settings=params, ticks=1)
+            result = plugin.decode(event)
+            clicks.apply(event, result)
+            return result["control"], result["ticks"], result["target"], result["step"]
+
+        self.assertEqual(job("dialRotate"), ("brightness", 1, "ip", 2))
+        self.assertEqual(job("keyDown"), ("contrast", 0, "ip", 2))
+        self.assertEqual(job("dialRotate"), ("contrast", 1, "ip", 2))
+        self.assertEqual(job("dialRotate", "knobs.1"), ("brightness", 1, "ip", 2))
+        self.assertEqual(job("keyDown", "knobs.0:hold"), ("brightness", 0, "ip", 2))
+        self.assertEqual(job("dialRotate"), ("contrast", 1, "ip", 2))
+        self.assertEqual(job("keyDown"), ("brightness", 0, "ip", 2))
+        self.assertEqual(job("dialRotate"), ("brightness", 1, "ip", 2))
+
+        job("keyDown")
+        clicks.reset("knobs.0")
+        self.assertEqual(job("dialRotate"), ("brightness", 1, "ip", 2))
+        for alternate in ("none", "brightness", "fake-control", []):
+            self.assertEqual(job("keyDown", params=dict(settings, clickControl=alternate)),
+                             ("brightness", 0, "ip", 2))
+        self.assertEqual(job("keyDown", params={"control": "brightness"}),
+                         ("brightness", 0, "tv", 1))
+
+    def test_color_temperature_reads_and_moves_between_ip_presets(self):
+        wire = mock.Mock()
+        current = "Standard"
+
+        def rpc(method, params, *, allowed):
+            nonlocal current
+            self.assertEqual(method, "colorToneControl")
+            self.assertTrue(allowed())
+            if params:
+                current = params["colorTone"]
+            return {"colorTone": current}
+
+        wire.call.side_effect = rpc
+        self.ctrl.ip_remote = ip.Remote(self.root / "panel.json", "test", self.adapter.connected, transport=wire)
+        with mock.patch.object(bridge, "hardware") as hw, mock.patch.object(ip.time, "sleep"):
+            self.assertEqual(self.adapter.execute(tick("picture", "colorTemperature", 0))["caption"],
+                             "Color temperature Standard · IP")
+            self.assertEqual(wire.call.call_count, 1)
+            self.assertIsNone(wire.call.call_args.args[1])
+            self.assertEqual(self.adapter.execute(tick("picture", "colorTemperature", 3))["caption"],
+                             "Color temperature Warm2 · IP")
+            self.assertEqual(current, "Warm2")
+            self.adapter.execute(tick("picture", "colorTemperature", 1))
+            self.assertEqual([args.args[1] for args in wire.call.call_args_list if args.args[1]],
+                             [{"colorTone": "Warm2"}])
+            current = "Custom"
+            with self.assertRaisesRegex(picture.Unsupported, "preset unavailable"):
+                self.adapter.execute(tick("picture", "colorTemperature", -1))
+            self.assertEqual(current, "Custom")
+            hw.assert_not_called()
+
+    def test_color_temperature_falls_back_only_when_ip_write_can_be_excluded(self):
+        self.ctrl.ip_remote = mock.Mock()
+        self.ctrl.ip_remote.get.side_effect = ip.Offline("no IP")
+        job = tick("picture", "colorTemperature", 1)
+        with mock.patch.object(bridge, "hardware", return_value={"caption": "Color temperature 6500"}) as hw:
+            self.assertEqual(self.adapter.execute(job)["caption"], "Color temperature 6500")
+            hw.assert_called_once()
+            with self.assertRaisesRegex(picture.Unsupported, "IP Remote unavailable"):
+                self.adapter.execute(dict(job, target="ip"))
+            self.ctrl.ip_remote.get.side_effect = None
+            self.ctrl.ip_remote.get.return_value = "Standard"
+            self.ctrl.ip_remote.change.side_effect = ip.Unconfirmed("not confirmed")
+            with self.assertRaises(ip.Unconfirmed):
+                self.adapter.execute(job)
+            hw.assert_called_once()
+
+    def test_picture_cycle_uses_every_catalog_control_in_numeric_slot_order(self):
+        for windows in (True, False):
+            manifest = protocol.manifest(windows)
+            self.assertEqual(manifest["version"], "1.4.0")
+            picture = next(action for action in manifest["actions"] if action["id"] == "picture")
+            params = picture["params"]
+            self.assertEqual([param["key"] for param in params[:3]], ["control", "target", "step"])
+            self.assertEqual([param["label"] for param in params[3:]], [f"Cycle {n}" for n in range(2, 15)])
+            for param in params[3:]:
+                self.assertEqual(param["default"], "none")
+                self.assertEqual(dict(param["options"]), {"none": "None", **protocol.HARDWARE})
+
+        clicks = plugin.PictureClicks()
+        ordered = list(protocol.HARDWARE)
+        fields = [param["key"] for param in params[3:]]
+        self.assertEqual(fields, ["clickControl", *[f"clickControl{n}" for n in range(2, 14)]])
+        # Settings are a JSON object and need not preserve the manifest order.
+        settings = dict(reversed(list(zip(fields, ordered[1:]))))
+        settings.update(control=ordered[0], target="ip", step=3)
+
+        def dispatch(kind):
+            event = dict(event=kind, context="knobs.0", action="picture", settings=settings, ticks=-1)
+            job = plugin.decode(event)
+            clicks.apply(event, job)
+            return job["control"], job["ticks"], job["target"], job["step"]
+
+        self.assertEqual(dispatch("dialRotate"), (ordered[0], -1, "ip", 3))
+        for control in ordered[1:] + ordered[:1]:
+            self.assertEqual(dispatch("keyDown"), (control, 0, "ip", 3))
+            self.assertEqual(dispatch("dialRotate"), (control, -1, "ip", 3))
+
+        settings.clear()
+        settings.update(control="brightness", clickControl="none", clickControl2="sharpness",
+                        clickControl3="brightness", clickControl4="sharpness", clickControl9={},
+                        clickControl10="color", clickControl13="power")
+        self.assertEqual([dispatch("keyDown")[0] for _ in range(4)],
+                         ["sharpness", "color", "brightness", "sharpness"])
+        settings["clickControl2"] = "contrast"
+        self.assertEqual(dispatch("dialRotate")[0], "brightness")
+        self.assertEqual(dispatch("keyDown")[0], "contrast")
+
+    def test_hubdeck_base_turn_uses_hold_mapping_until_release(self):
+        held = plugin.HeldRotaries()
+        press = dict(event="keyDown", context="knobs.0", action="picture",
+                     settings={"control": "brightness"})
+        hold = dict(event="keyDown", context="knobs.0:hold", action="picture",
+                    settings={"control": "contrast", "target": "ip"})
+        turn = dict(press, event="dialRotate", ticks=1)
+
+        self.assertEqual(plugin.decode(held.route(press, 100))["control"], "brightness")
+        held.route(hold, 101)
+        self.assertEqual(plugin.decode(held.route(turn, 102))["control"], "contrast")
+        self.assertEqual(plugin.decode(held.route(turn, 102))["target"], "ip")
+        self.assertEqual(plugin.decode(held.route(dict(turn, context="knobs.1"), 102))["control"], "brightness")
+        held.route(dict(event="keyUp", context="knobs.0"), 103)
+        self.assertEqual(plugin.decode(held.route(turn, 104))["control"], "brightness")
+
+        held.route(hold, 105)
+        held.route(dict(event="willDisappear", context="knobs.0"), 106)
+        self.assertEqual(plugin.decode(held.route(turn, 107))["control"], "brightness")
+        held.route(hold, 108)
+        self.assertEqual(plugin.decode(held.route(turn, 108 + held.MAX_HOLD_SECONDS))["control"], "brightness")
 
     def test_off_or_hdmi_lost_blocks_ordinary_gestures(self):
         for hdmi, off in ((False,False),(True,True)):
@@ -291,17 +469,55 @@ class PluginTests(unittest.TestCase):
         self.adapter.execute(tick("mode","picture",0))
         self.assertEqual([(x["command"], x["arguments"]) for x in posts],[("setPictureMode", ["Game"])])
 
+    def test_mode_press_cannot_apply_preview_from_previous_control_appearance(self):
+        group = {"supportedPictureModes": {"value": ["Game", "Graphic"]},
+                 "pictureMode": {"value": "Graphic"}}
+        self.tv._run.return_value = json.dumps(
+            {"components": {"main": {"samsungvd.pictureMode": group}}}
+        )
+        old = dict(tick("mode", "picture", 1), view="0" * 32)
+        new = dict(tick("mode", "picture", 0), view="1" * 32)
+        self.assertEqual(self.adapter.execute(old)["caption"], "Press: Game")
+        self.assertIn("Graphic", self.adapter.execute(new)["caption"])
+        self.assertEqual([c.kwargs["api_request"][0] for c in self.tv._run.call_args_list],
+                         ["GET", "GET"])
+
     def test_explicit_remote_dial_routes_relative_steps_to_each_platform_worker(self):
+        self.tv.ip_mixer = True
+        self.tv.commit.return_value = (True, 0)
         for platform in ("macOS","Windows"):
             worker = load_worker(platform)
             with mock.patch.object(threading.Thread, "start"):
                 v = worker({"tv_volume_refresh_seconds":30,"tv_volume_floor":10}, self.tv)
             self.ctrl.volume = v
-            self.adapter.execute(tick("rocker","volume",-2))
-            self.assertEqual(v._relative_delta, -2)
-            self.assertEqual(v._commands.qsize(),1)
+            v._tv_volume = 15
+            confirmed = v.plugin_level_after
+
+            def readback(marker):
+                self.assertFalse(self.adapter.lock.locked())
+                self.assertEqual(v._relative_delta, -2)
+                self.assertEqual(v._commands.qsize(),1)
+                self.assertIsNone(confirmed(marker, timeout=0))  # A pending turn cannot use an old value.
+                v._buffer_deadline = time.monotonic() - 1
+                v._flush_volume_buffer(0)
+                return confirmed(marker, timeout=0)
+
+            with mock.patch.object(v, "plugin_level_after", side_effect=readback), \
+                 mock.patch.dict(v._flush_volume_buffer.__globals__,
+                                 hdmi_target_connected=lambda _: True, hdmi_tv_connected=lambda _: True):
+                self.assertEqual(self.adapter.execute(tick("rocker","volume",-2))["caption"], "TV volume 0")
             v._stop.set()
             self.assertFalse(v.plugin_steps(1))
+        self.assertEqual([call.args[2] for call in self.tv.commit.call_args_list], [-2, -2])
+
+    def test_volume_feedback_never_replays_a_turn_without_readback(self):
+        volume = self.ctrl.volume
+        volume.plugin_steps.return_value = (1, 2)
+        volume.plugin_level_after.return_value = None
+        self.assertEqual(self.adapter.execute(tick("rocker", "volume", 3))["caption"],
+                         "TV volume +3 • level unavailable")
+        volume.plugin_steps.assert_called_once_with(3)
+        volume.plugin_level_after.assert_called_once_with((1, 2))
 
     def test_lan_uses_the_live_websocket_without_creating_a_cloud_client(self):
         self.adapter.cloud = False

@@ -134,6 +134,13 @@ class TestRemote(unittest.TestCase):
         self.assertNotEqual(ip.binding_id(cfg), ip.binding_id(dict(cfg,smartthings_device_id="tv2")))
         self.assertNotEqual(ip.binding_id(cfg), ip.binding_id(dict(cfg,tv_hdmi_edid_sha256="b"*64)))
 
+    def test_malformed_windows_binding_disables_optional_remote(self):
+        ip.Pairing("10.0.0.15", 1516, "a"*64, "test-only", "old").save(self.path.parent / "ip-remote.json")
+        for target in ([], "old", {"path": [], "manufacturer": 1, "product": 2}):
+            with self.subTest(target=target), self.assertLogs("test", level="WARNING"):
+                cfg = {"control_method": "lan", "tv_ip": "10.0.0.15", "hdmi_target": target}
+                self.assertIsNone(ip.configured(self.path.parent, cfg, lambda: True, logging.getLogger("test")))
+
     def test_flat_auth_error_missing_and_wrong_reply_never_expose_raw_data(self):
         for raw, kind in (({"error":{"code":-32010,"message":"example-secret"}},ip.PairRequired),
                           ({"code":-32700,"message":"example-secret"},ip.PairRequired),
@@ -213,6 +220,17 @@ class ManagementTests(unittest.TestCase):
         client = cli.make_remote(self.root)
         with patch.object(ip, "HTTPSConnection",side_effect=AssertionError), self.assertRaises(ip.RemoteError):
             cli.execute(client, cli.commands().parse_args(["pair"]))
+
+    def test_console_rejects_nonlocal_session_address_before_connecting(self):
+        path = self.root / service.SESSION
+        for family, address in (("AF_UNIX", "relative.socket"), ("AF_PIPE", r"\\remote\pipe\daemon"),
+                                ("AF_UNIX", ["192.168.1.40", 1516])):
+            with self.subTest(family=family, address=address):
+                path.write_text(json.dumps({"address": address, "key": "ab" * 32}))
+                with patch.object(service, "FAMILY", family), patch.object(service, "Client") as connect:
+                    with self.assertRaises(ip.RemoteError):
+                        service.Console(self.root).request({"command": "status"}, None)
+                    connect.assert_not_called()
 
     def test_ip_console_uses_running_service_and_controller_endpoint_without_address_prompt(self):
         self.cfg.update(control_method="lan",tv_ip="192.168.1.41")
