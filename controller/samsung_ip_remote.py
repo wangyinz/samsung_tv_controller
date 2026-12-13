@@ -27,6 +27,10 @@ class PairRequired(Unavailable):
     pass
 
 
+class Offline(Unavailable):
+    """Transport failed before a write could have reached the TV."""
+
+
 class Rejected(RemoteError):
     def __init__(self, code):
         self.code = code
@@ -220,7 +224,7 @@ class Transport:
                 raise Unconfirmed("IP Remote write unconfirmed; not retried") from None
             if isinstance(exc, RemoteError):
                 raise
-            raise Unavailable(f"TV connection failed ({type(exc).__name__})") from None
+            raise Offline(f"TV connection failed ({type(exc).__name__})") from None
         finally:
             connection.close()
 
@@ -307,6 +311,7 @@ class Remote:
         self._transport = transport
         self._injected = transport is not None
         self._generation = None
+        self.retry_after = 0.
 
     def pair(self, host, port=1516, *, approve):
         host = private_ip(host)
@@ -326,6 +331,7 @@ class Remote:
                 raise RemoteError("Pairing not saved")
             candidate.save(self.path)
             self._generation = None
+            self.retry_after = 0.
             return {"paired": True, "host": host, "port": port, **info}
 
     def forget(self):
@@ -347,12 +353,20 @@ class Remote:
                     pairing = Pairing.load(self.path, self.binding)
                     self._transport = Transport(pairing.host, pairing.port, pairing)
                     self._generation = gen
+                    self.retry_after = 0.
+            if time.monotonic() < self.retry_after:
+                raise Offline("IP Remote offline")
             def allowed():
                 return self.connected() and guard()
             def call(method, params=None):
                 if not allowed():
                     raise Unavailable("TV is no longer eligible")
-                return self._transport.call(method, params, allowed=allowed)
+                try:
+                    return self._transport.call(method, params, allowed=allowed)
+                except Offline:
+                    # A blocked LAN should cost one timeout, not one per detent.
+                    self.retry_after = time.monotonic() + 15
+                    raise
             yield call
 
     def status(self, group="tv", *, guard=lambda: True):

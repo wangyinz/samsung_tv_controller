@@ -15,7 +15,7 @@ from xml.etree import ElementTree as ET
 from test_volume_menu import ROOT, load_worker
 
 sys.path.insert(0, str(ROOT / "HubDeck"))
-sys.path.insert(0, str(ROOT / "IPRemote"))
+sys.path.insert(0, str(ROOT / "controller"))
 sys.path.insert(0, str(ROOT / "QN990F_macOS_Controller"))
 import install_plugin
 import native_turns
@@ -57,7 +57,7 @@ class PluginTests(unittest.TestCase):
                 panel.update(params)
             return {name: panel[name]}
         wire.call.side_effect = rpc
-        self.adapter.ip = ip.Remote(self.root / "panel.json", "test", self.adapter.connected, transport=wire)
+        self.ctrl.ip_remote = ip.Remote(self.root / "panel.json", "test", self.adapter.connected, transport=wire)
         with mock.patch.object(bridge, "hardware", side_effect=AssertionError), \
              mock.patch.object(ip.time, "sleep"):
             for n, control in enumerate(("brightness", "contrast", "shadowDetail")):
@@ -75,7 +75,7 @@ class PluginTests(unittest.TestCase):
     def test_ip_mode_does_not_apply_a_stale_preview(self):
         wire = mock.Mock()
         wire.call.side_effect = [{"colorTone": "Standard"}, {"colorTone": "Warm2"}]
-        self.adapter.ip = ip.Remote(self.root / "panel.json", "test", self.adapter.connected, transport=wire)
+        self.ctrl.ip_remote = ip.Remote(self.root / "panel.json", "test", self.adapter.connected, transport=wire)
         preview = self.adapter.execute(tick("ipMode", "colorTone", 1))
         self.assertIn("Warm1",preview["caption"])
         with self.assertRaises(ip.InvalidValue):
@@ -84,11 +84,88 @@ class PluginTests(unittest.TestCase):
         self.tv._run.assert_not_called()
 
     def test_ip_remote_uncertain_write_never_replayed_over_cloud(self):
-        self.adapter.ip = mock.Mock()
-        self.adapter.ip.key.side_effect = ip.Unconfirmed("Outcome unknown")
+        self.ctrl.ip_remote = mock.Mock()
+        self.ctrl.ip_remote.key.side_effect = ip.Unconfirmed("Outcome unknown")
         with self.assertRaises(ip.Unconfirmed):
             self.adapter.execute(tick("rocker","horizontal",-1))
         self.tv._run.assert_not_called()
+
+    def test_unreachable_ip_uses_existing_hardware_and_then_recovers_on_same_knob(self):
+        job = tick("picture", "brightness", -2)
+        self.ctrl.ip_remote = mock.Mock()
+        self.ctrl.ip_remote.change.side_effect = [ip.Offline("no IP"), 22]
+        with mock.patch.object(bridge, "hardware", return_value={"caption":"Brightness 42 / 100"}) as hw:
+            self.assertIn("42", self.adapter.execute(job)["caption"])
+            self.assertIn("22", self.adapter.execute(job)["caption"])
+            hw.assert_called_once()
+            self.assertEqual(hw.call_args.args[3:5], ("brightness", -2))
+
+    def test_auto_picture_uses_computer_only_when_the_setting_is_equivalent(self):
+        self.ctrl.ip_remote = mock.Mock()
+        self.ctrl.ip_remote.change.side_effect = ip.Offline("no TV")
+        self.adapter.desktop = mock.Mock()
+        self.adapter.desktop.apply.return_value = {"caption":"PC Contrast +2"}
+        with mock.patch.object(bridge, "hardware", side_effect=picture.Unsupported("unavailable")):
+            self.assertEqual(self.adapter.execute(tick("picture","contrast",2))["caption"],"PC Contrast +2")
+            self.assertEqual(self.adapter.desktop.apply.call_args.args[:2], ("contrast",2))
+            with self.assertRaises(picture.Unsupported):
+                self.adapter.execute(dict(tick(), target="tv"))
+            with self.assertRaises(picture.Unsupported):
+                self.adapter.execute(tick("picture","sharpness",1))
+            self.adapter.desktop.apply.assert_called_once()
+
+    def test_picture_writes_are_never_replayed_after_ambiguous_outcome_or_loss_of_hdmi(self):
+        self.ctrl.ip_remote = mock.Mock()
+        self.ctrl.ip_remote.change.side_effect = ip.Unconfirmed("no response after write")
+        with mock.patch.object(bridge, "hardware") as hw, mock.patch.object(self.adapter.desktop,"apply") as pc:
+            with self.assertRaises(ip.Unconfirmed):
+                self.adapter.execute(tick())
+            hw.assert_not_called()
+            self.ctrl.ip_remote.change.side_effect = ip.Offline("offline")
+            hw.side_effect = picture.UnknownWrite("no DDC confirmation")
+            with self.assertRaises(picture.UnknownWrite):
+                self.adapter.execute(tick())
+            def lost(*args):
+                self.connected = False
+                raise picture.Unsupported("offline")
+            hw.side_effect = lost
+            with self.assertRaises(picture.Unsupported):
+                self.adapter.execute(tick())
+            pc.assert_not_called()
+
+    def test_mode_preview_stays_with_cloud_if_ip_recovers_and_never_cross_applies(self):
+        self.ctrl.ip_remote = mock.Mock()
+        self.ctrl.ip_remote.get.side_effect = [ip.Offline("offline"), "Standard"]
+        group = {"supportedPictureModes":{"value":["Movie","Graphic"]}, "pictureMode":{"value":"Graphic"}}
+        cloud = {"components":{"main":{"samsungvd.pictureMode":group}}}
+        self.tv._run.return_value = json.dumps(cloud)
+        self.assertIn("Movie",self.adapter.execute(tick("ipMode","picture",1))["caption"])
+        self.adapter.execute(tick("ipMode","picture",0))
+        self.ctrl.ip_remote.change.assert_not_called()
+        writes = [c for c in self.tv._run.call_args_list if c.kwargs["api_request"][0]=="POST"]
+        self.assertEqual(len(writes),1)
+        self.assertEqual(writes[0].kwargs["api_request"][2]["commands"][0]["arguments"],["Movie"])
+        self.assertIn("Movie",self.adapter.execute(tick("mode","picture",1))["caption"])
+        self.ctrl.ip_remote.change.side_effect = ip.Offline("offline")
+        self.tv._run.reset_mock()
+        self.assertIn("preview again",self.adapter.execute(tick("mode","picture",0))["caption"])
+        self.tv._run.assert_not_called()
+
+    def test_upgrade_refreshes_only_the_existing_enabled_plugin_in_place(self):
+        hub, app = self.root / "hub", self.root / "app"
+        app.mkdir()
+        hub.mkdir()
+        (app / "QN990FController.py").write_text("from hubdeck_tv.bridge import start")
+        self.assertIsNone(install_plugin.install(app,hub,False,upgrade_existing=True))
+        dest = install_plugin.install(app,hub,False)
+        old_id = json.loads((dest / "manifest.json").read_text())["id"]
+        (dest/"manifest.json").write_text("{}")
+        self.assertEqual(dest,install_plugin.install(app,hub,False,upgrade_existing=True))
+        self.assertEqual(json.loads((dest / "manifest.json").read_text())["id"], old_id)
+        self.assertEqual(list((hub/"plugins").iterdir()), [dest])
+        (app / "hubdeck-plugin.enabled").unlink()
+        self.assertIsNone(install_plugin.install(app,hub,False,upgrade_existing=True))
+        self.assertFalse((app / "hubdeck-plugin.enabled").exists())
 
     def test_both_workers_rebase_a_key_burst_on_the_panel_not_a_stale_cloud_value(self):
         for platform, live, expected in (("macOS", 9, 7), ("Windows", 11, 10), ("Windows", 8, 8)):

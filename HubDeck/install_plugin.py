@@ -15,13 +15,16 @@ SOURCE = HERE / "SamsungTV"
 HOST = ("__init__.py", "protocol.py", "desktop.py", "picture.py", "bridge.py")
 
 
-def install(root, hub, windows):
+def install(root, hub, windows, *, upgrade_existing=False):
+    target = hub / "plugins" / PLUGIN_ID
+    if upgrade_existing and (not (root / "hubdeck-plugin.enabled").is_file()
+                             or not (target / ".samsung-tv-controller").is_file()):
+        return None
     controller = root / "QN990FController.py"
     if not controller.is_file() or "from hubdeck_tv.bridge import start" not in controller.read_text(encoding="utf-8-sig"):
         raise ValueError("First install this release of Samsung TV Controller.")
     if not hub.is_dir():
         raise ValueError("Open HubDeck at least once first.")
-    target = hub / "plugins" / PLUGIN_ID
     adapter = root / "hubdeck_tv"
     if target.exists() and not (target / ".samsung-tv-controller").is_file():
         raise ValueError(f"Existing non-managed plugin: {target}")
@@ -77,6 +80,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disable", action="store_true", help="Stop the bridge without editing controls")
     parser.add_argument("--reload-mac", action="store_true", help="Reload an already running Mac TV controller")
+    parser.add_argument("--upgrade-existing", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if sys.platform not in ("darwin", "win32"):
         parser.error("Use macOS or Windows.")
@@ -88,14 +92,16 @@ def main():
     windows = sys.platform == "win32"
     hub = (Path(os.environ["APPDATA"]) if windows else root.parent) / "dev.hubdeck.app"
     try:
-        target = install(root, hub, windows)
+        target = install(root, hub, windows, upgrade_existing=args.upgrade_existing)
+        if target is None:
+            return 0
         if not windows and args.reload_mac:
             reload_mac(root)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"Plugin setup: {exc}", file=sys.stderr)
         return 1
     print(f"Installed: {target}")
-    if windows or not args.reload_mac:
+    if not args.upgrade_existing and (windows or not args.reload_mac):
         print("When the picture is on, restart the TV controller.")
     print("Fully quit and reopen HubDeck to load the plugin.")
     print("Choose Samsung TV Controller in a knob's action list. No assignments were changed.")

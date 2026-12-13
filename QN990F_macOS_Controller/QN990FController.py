@@ -3369,6 +3369,7 @@ def run_daemon(cfg):
     backend = MacOSBackend()
     ctrl = None
     plugin = None
+    console = None
     lock = None
     hid_thread = None
     stop = threading.Event()
@@ -3389,6 +3390,13 @@ def run_daemon(cfg):
             logger.warning("Could not identify the default audio output: %s", exc)
         ctrl = Controller(cfg, backend, volume_menu=True, resume_off=consume_plugin_reload(cfg))
         ctrl.start_authorization_monitor()
+        if (APP_DIR / "remote_service.py").is_file():
+            try:
+                import remote_service
+                console = remote_service.start(ctrl, cfg, APP_DIR, lambda: (
+                    not ctrl._stop.is_set() and not ctrl.is_off() and hdmi_tv_connected(cfg)), logger)
+            except Exception as exc:
+                logger.warning("Controller console unavailable (%s)", type(exc).__name__)
         if (APP_DIR / "hubdeck-plugin.enabled").is_file():
             try:
                 from hubdeck_tv.bridge import start
@@ -3424,6 +3432,8 @@ def run_daemon(cfg):
         if hid_thread:
             hid_thread.join(timeout=3.0)
         backend.unregister_volume_keys()
+        if console:
+            console.close()
         if plugin:
             plugin.close()
         if ctrl: ctrl.stop()

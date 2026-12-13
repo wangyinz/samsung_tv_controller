@@ -14,12 +14,14 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "IPRemote"))
+sys.path.insert(0, str(ROOT / "controller"))
 import samsung_ip_remote as ip
 import ip_remote_cli as cli
+import remote_service as service
 
 
 class Panel:
@@ -156,6 +158,18 @@ class TestRemote(unittest.TestCase):
             self.tv.key("right", 3)
         self.assertEqual(self.panel.call.call_count,2)
 
+    def test_failed_connection_backs_off_then_uses_ip_again(self):
+        wire = Mock()
+        self.tv._transport = wire
+        wire.call.side_effect = [ip.Offline("unreachable"), {"backlight": 21}]
+        with patch.object(ip.time, "monotonic", return_value=100):
+            for _ in range(2):
+                with self.assertRaises(ip.Offline):
+                    self.tv.get("brightness")
+            self.assertEqual(wire.call.call_count, 1)
+        with patch.object(ip.time, "monotonic", return_value=116):
+            self.assertEqual(self.tv.get("brightness"), 21)
+
     def test_remote_key_names_and_explicit_power(self):
         self.tv.key("down")
         self.tv.key("channelDown")
@@ -166,6 +180,63 @@ class TestRemote(unittest.TestCase):
             self.assertEqual(cli.execute(self.tv,cli.commands().parse_args(["power","off"])),{"cancelled":True})
         self.assertEqual(self.panel.writes,[("remoteKeyControl",{"remoteKey":"cursorDn"}),
             ("channelUpDnControl",{"control":"channelDn"}),("volumeUpDnControl",{"control":"volumeDn"})])
+
+
+class ManagementTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cfg = {"control_method": "smartthings", "smartthings_device_id": "our-tv",
+                    "tv_hdmi_edid_sha256": "a"*64}
+        self.ctrl = SimpleNamespace(ip_remote=None, volume=None, tv=Mock())
+        self.svc = service.ControllerService(self.ctrl, self.cfg, self.root, lambda: True, logging.getLogger("test"))
+
+    def test_controller_decides_endpoint_and_does_not_guess_or_reuse_after_rebind(self):
+        self.assertEqual(self.svc.endpoint(), (None, None))
+        with patch.object(ip, "HTTPSConnection", side_effect=AssertionError):
+            with self.assertRaisesRegex(ip.RemoteError, "no local address"):
+                self.svc.dispatch({"command": "pair"}, None)
+            with self.assertRaisesRegex(ip.RemoteError, "without an address"):
+                self.svc.dispatch({"command": "pair", "address": "192.168.1.12"}, None)
+        self.cfg.update(volume_upnp_ip="10.0.0.11",volume_upnp_udn="uuid:confirmed")
+        self.assertEqual(self.svc.endpoint(), ("10.0.0.11", 1516))
+        ip.Pairing("10.0.0.15", 1515, "a"*64, "test-only", self.svc.binding).save(self.svc.pair_file)
+        self.assertEqual(self.svc.endpoint(), ("10.0.0.15", 1515))
+        self.svc.dispatch({"command":"address", "address":"10.0.0.18"},None)
+        self.assertEqual(self.svc.endpoint(), ("10.0.0.18",1516))
+        other = service.ControllerService(self.ctrl, dict(self.cfg,smartthings_device_id="other",
+                                          volume_upnp_udn=""), self.root, lambda:True, logging.getLogger("test"))
+        self.assertEqual(other.endpoint(), (None,None))
+
+    def test_missing_daemon_cannot_fall_through_to_standalone_or_make_a_tv_connection(self):
+        client = cli.make_remote(self.root)
+        with patch.object(ip, "HTTPSConnection",side_effect=AssertionError), self.assertRaises(ip.RemoteError):
+            cli.execute(client, cli.commands().parse_args(["pair"]))
+
+    def test_ip_console_uses_running_service_and_controller_endpoint_without_address_prompt(self):
+        self.cfg.update(control_method="lan",tv_ip="192.168.1.41")
+        service_thread = service.ControllerService(self.ctrl,self.cfg,self.root,lambda:True,logging.getLogger("test"))
+        service_thread.start()
+        self.addCleanup(service_thread.close)
+        wire = Mock()
+        wire.call.side_effect = [("b"*64,"test-only"),{"volume":12},{"modelID":"Test TV"},{"volume":12}]
+        def confirm(prompt):
+            self.assertIn("approve this exact TV",prompt)
+            return "yes"
+        output = io.StringIO()
+        with patch.object(ip,"Transport",return_value=wire) as transport, patch("builtins.input",side_effect=confirm), \
+             contextlib.redirect_stdout(output):
+            client = cli.make_remote(self.root)
+            result = cli.execute(client,cli.commands().parse_args(["pair"]))
+            self.assertTrue(result["paired"])
+            self.assertEqual(transport.call_args_list[0].args,("192.168.1.41",1516))
+            self.assertIsNotNone(self.ctrl.ip_remote)
+            self.assertEqual(client.request({"command":"get","control":"volume"},None), {"volume":12})
+            self.assertTrue(client.request({"command":"forget"},None)["forgotten"])
+            self.assertIsNone(self.ctrl.ip_remote)
+        self.assertNotIn("test-only",output.getvalue())
+        self.assertFalse((self.root/"manual-ip-remote.json").exists())
 
 
 @unittest.skipUnless(shutil.which("openssl"), "local TLS test requires openssl")

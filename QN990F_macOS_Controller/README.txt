@@ -54,13 +54,15 @@ Off / restore test before it enables background startup.
 
 Connection Modes
 ----------------
-Optional Samsung IP Remote: extract the full distribution including IPRemote.
-Right-click TV > Samsung IP Remote... and choose Pair. Approve the prompt on
+Optional Samsung IP Remote: extract the full distribution including controller/.
+Right-click TV > TV controls and pairing... and choose Pair. Approve the prompt on
 the intended TV. Inspect reads hardware controls without changing them.
-Restart Controller after pairing, then update the HubDeck plugin if installed.
+The controller supplies the address. A cloud-only TV without a saved local
+address can stay on SmartThings or use option 10 to save it once.
+The controller updates the existing enabled HubDeck plugin in place.
 The local IP channel takes priority for actual TV volume and supported picture
 controls. It does not replace the Picture Off hotkey's transport. For a manual
-console without background control, see IPRemote/README.md.
+console without background control, see controller/README.md.
 
 The installer asks you to choose one of these modes:
 

@@ -64,7 +64,7 @@ on buildStatusMenu()
     my addFullMenuItem(my actionItem("Bind Current TV Audio Output…", "bindAudioOutput:"))
     my addFullMenuItem(my actionItem("Rebind HDMI TV…", "rebindHDMITV:"))
     if (current application's NSFileManager's defaultManager()'s fileExistsAtPath:(appDir & "IP-Remote.command")) as boolean then
-        my addFullMenuItem(my actionItem("Samsung IP Remote…", "openIPRemote:"))
+        my addFullMenuItem(my actionItem("TV controls and pairing…", "openIPRemote:"))
     end if
     my addFullMenuItem(my actionItem("Reauthorize SmartThings…", "reauthorizeSmartThings:"))
     my addFullMenuItem(my actionItem("Restart Controller", "restartController:"))

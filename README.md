@@ -18,7 +18,7 @@ monitor.
 
 ## Features
 
-- Optional [Samsung IP Remote](IPRemote/README.md) for hardware brightness,
+- Optional [Samsung IP Remote](controller/README.md) for hardware brightness,
   contrast, sharpness, shadow detail, sound and more, with a read-only capability
   check. Use it with the background controller and MasterHUB or as an independent
   manual console. These IP commands are model-dependent and simulator-tested.
@@ -177,18 +177,20 @@ the other computer's otherwise separate CLI authorization.
 
 ## Installation
 
-For a stand-alone manual remote, unpack the [IPRemote](IPRemote/README.md)
-folder and launch `IP-Remote.cmd` or `IP-Remote.command` with Python 3.9+
-available. No Samsung account or background installation is needed for that
-console. For integration, extract the **whole** distribution before running the
-platform installer, keeping `IPRemote`, `HubDeck` and the controller folder
-next to one another. Right-click **TV → Samsung IP Remote…** to pair the LAN
-channel after setup. It is off until explicitly paired. Run **Inspect controls**
-before trying a setting. Restart the controller after pairing or forgetting.
-Update the [HubDeck plugin](HubDeck/SamsungTV/README.md) separately if used.
+Extract the **whole** distribution. Keep the platform folder alongside
+`controller/` (the shared TV connection code) and `HubDeck/` (the only
+MasterHUB plugin). Run the platform installer below. An existing enabled
+plugin is updated in place. New users who want MasterHUB controls can
+[install the plugin once](HubDeck/SamsungTV/README.md). No pairing, address
+or credentials are entered in HubDeck.
 
-Download or clone the repository and keep all files in the selected platform
-directory together.
+[IP Remote](controller/README.md) is an optional controller transport.
+To enable it, right-click **TV → TV controls and pairing… → Pair**. The running
+controller uses its known TV address and asks for approval on that TV. A
+SmartThings device ID alone is not a LAN address. If no local address is
+known, keep using the original controls or save it once in **TV controls
+and pairing**. No extra plugin, profile changes or service restart are needed
+to switch between paired and unpaired operation.
 
 ### macOS
 
@@ -254,8 +256,11 @@ restore the picture. Modifier keys alone do not wake it.
 For a **Cooler Master MasterHUB**, [install the Samsung TV HubDeck plugin](HubDeck/SamsungTV/README.md)
 to assign independent picture, sound, input, navigation and playback controls to
 knobs and keys. The plugin uses the running controller and does not edit profiles.
-Hardware brightness and contrast depend on the TV's DDC/CI or UPnP support. The
-separate computer picture action adjusts the display output on this host only.
+Brightness and contrast try paired IP Remote first, then the original DDC/CI
+and bound UPnP paths. If none can read the setting, Auto uses the computer's
+output curve when supported. Choose **TV only** to forbid software fallback,
+or **Computer picture** to always adjust this host. A command with an unknown
+outcome is never replayed through another path.
 
 You can also [enable native HubDeck observation](HubDeck/README.md)
 to keep the original Now Playing screen, track title, progress ring and press gestures.
@@ -593,7 +598,7 @@ Run the macOS unit suite on macOS:
 
 ```sh
 python3 -B -m unittest discover -s QN990F_macOS_Controller/tests -v
-python3 -B -m unittest discover -s IPRemote/tests -v
+python3 -B -m unittest discover -s controller/tests -v
 ```
 
 The suite also stress-tests both platforms' real log handlers through multiple

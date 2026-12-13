@@ -10,7 +10,7 @@ import uuid
 
 from .desktop import Desktop
 from .picture import hardware, Unsupported, UnknownWrite
-from .protocol import BUTTONS, HARDWARE, IP_MODES, MODES, ROCKER, fresh, read, validate, write
+from .protocol import BUTTONS, DESKTOP, HARDWARE, IP_MODES, MODES, ROCKER, fresh, read, validate, write
 
 KEYS = {"muteToggle": "KEY_MUTE", "menu": "KEY_MENU", "tools": "KEY_TOOLS",
         "home": "KEY_HOME", "enter": "KEY_ENTER", "exit": "KEY_EXIT", "back": "KEY_RETURN",
@@ -37,7 +37,6 @@ class Bridge:
         self.ctrl, self.cfg, self.tv, self.api = ctrl, cfg, ctrl.tv, api
         self.root, self.connected, self.off, self.lock = Path(root), connected, off, operation_lock
         self.cloud = cfg["control_method"] == "smartthings"
-        self.ip = getattr(ctrl, "ip_remote", None)
         self.session = uuid.uuid4().hex
         self.desktop = Desktop(cfg, api)
         self.choices = {}
@@ -47,6 +46,11 @@ class Bridge:
         self.end = threading.Event()
         self.enabled = self.root / "hubdeck-plugin.enabled"
         self.thread = threading.Thread(target=self.run, name="TV-HubDeck", daemon=True)
+
+    @property
+    def ip(self):
+        # The running controller can pair, replace or forget the transport.
+        return getattr(self.ctrl, "ip_remote", None)
 
     def alive(self):
         return not self.end.is_set() and self.enabled.is_file()
@@ -140,7 +144,8 @@ class Bridge:
             result = self.ip.get(control, guard=allowed)
         return feedback(f"{IP_MODES[control]}: {result}")
 
-    def _picture(self, control, delta, allowed):
+    def _picture(self, control, delta, allowed, target):
+        ip_error = None
         if self.ip:
             from samsung_ip_remote import SETTINGS, Unavailable, Rejected
             if control in SETTINGS:
@@ -150,16 +155,48 @@ class Bridge:
                              else self.ip.get(control, guard=allowed))
                     return {"caption": f"{HARDWARE[control]} {level} · IP",
                             "value": (level - spec.low) / (spec.high - spec.low)}
-                except (Unavailable, Rejected) as exc:
-                    # An IP mode lock or changed pairing must remain visible.
-                    raise Unsupported(str(exc)) from exc
+                except Rejected as exc:
+                    if exc.code not in (-32601, -32001):
+                        # Do not try to work around a picture-mode lock.
+                        raise Unsupported(str(exc)) from exc
+                    ip_error = str(exc)
+                except Unavailable as exc:
+                    ip_error = str(exc)
         if control in ("color", "tint", "shadowDetail", "gammaBT1886"):
-            raise Unsupported("Pair IP Remote first")
-        return hardware(self.cfg, self.api, self.root, control, delta, allowed)
+            raise Unsupported(ip_error or "Requires IP Remote")
+        if not allowed():
+            raise Unsupported("TV unavailable")
+        try:
+            return hardware(self.cfg, self.api, self.root, control, delta, allowed)
+        except Unsupported:
+            # hardware() only raises Unsupported before a write. An ambiguous
+            # write/failed readback must never change a second target.
+            if target != "auto" or control not in DESKTOP or not allowed():
+                raise
+            return self.desktop.apply(control, delta, allowed)
 
     def _mode(self, context, control, ticks, allowed):
-        if not self.cloud:
-            return self._ip_mode(context, control, ticks, allowed)
+        # A selection belongs to the provider whose options were previewed.
+        # Never reinterpret an index on the other provider mid-gesture.
+        local = ("ip", context, control)
+        cloud = (context, control)
+        pending_local = local in self.choices and fresh(self.choices[local][-1], 8)
+        pending_cloud = cloud in self.choices and fresh(self.choices[cloud][-1], 8)
+        if self.ip and not pending_cloud:
+            from samsung_ip_remote import Unavailable, Rejected
+            try:
+                return self._ip_mode(context, control, ticks, allowed)
+            except (Unavailable, Rejected) as exc:
+                if (isinstance(exc, Rejected) and exc.code not in (-32601, -32001)) or not self.cloud or control not in CYCLES:
+                    raise Unsupported(str(exc)) from exc
+        if pending_local:
+            self.choices.pop(local, None)
+            if not ticks:
+                return feedback("Route changed • preview again")
+        if not self.cloud or control not in CYCLES:
+            raise Unsupported("Requires IP Remote")
+        if not allowed():
+            raise Unsupported("TV unavailable")
         cap, choices, current, command = CYCLES[control]
         status = self._status()
         disabled = status.get("custom.disabledCapabilities", {}).get("disabledCapabilities", {}).get("value") or []
@@ -211,6 +248,7 @@ class Bridge:
             ok = self.ctrl.blank("hubdeck") if control == "blank" else self.ctrl.wake("hubdeck", source="HubDeck")
             return feedback(BUTTONS[control] + (" sent" if ok else " unavailable"))
         if self.off():
+            self.choices.clear()
             return feedback("Restore picture first")
 
         def allowed():
@@ -223,13 +261,14 @@ class Bridge:
                 return feedback("TV unavailable")
             delta = min(32, max(-32, ticks * step))
             if action == "picture":
-                return self._picture(control, delta, allowed)
+                target = job.get("target", "auto")
+                if target not in ("auto", "tv"):
+                    return feedback("Invalid picture target")
+                return self._picture(control, delta, allowed, target)
             if action == "desktop" or control == "reset":
                 return self.desktop.apply(control, delta, allowed)
-            if action == "mode":
+            if action in ("mode", "ipMode"):
                 return self._mode(context, control, ticks, allowed)
-            if action == "ipMode":
-                return self._ip_mode(context, control, ticks, allowed)
             if action == "rocker":
                 if not ticks:
                     key = {"volume": "muteToggle", "channel": "list", "tracks": "pause",

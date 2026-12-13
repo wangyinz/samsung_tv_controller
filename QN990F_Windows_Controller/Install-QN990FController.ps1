@@ -664,10 +664,10 @@ $InstalledFileNames = @(
     "README.txt"
 )
 $NativeHubDeckSource = Join-Path (Split-Path -Parent $PSScriptRoot) "HubDeck\native_turns.py"
-$IPRemoteSource = Join-Path (Split-Path -Parent $PSScriptRoot) "IPRemote"
+$IPRemoteSource = Join-Path (Split-Path -Parent $PSScriptRoot) "controller"
 $IPRemoteFiles = @()
 if (Test-Path -LiteralPath (Join-Path $IPRemoteSource "samsung_ip_remote.py") -PathType Leaf) {
-    $IPRemoteFiles = @("samsung_ip_remote.py", "ip_remote_cli.py", "IP-Remote.cmd")
+    $IPRemoteFiles = @("samsung_ip_remote.py", "remote_service.py", "ip_remote_cli.py", "IP-Remote.cmd")
     $InstalledFileNames += $IPRemoteFiles
 }
 if (Test-Path -LiteralPath $NativeHubDeckSource -PathType Leaf) {
@@ -898,6 +898,13 @@ try {
             -Arguments "-NoProfile -ExecutionPolicy Bypass -File `"$AppDir\Uninstall-QN990FController.ps1`"" `
             -WorkingDirectory $AppDir
 
+        $HubDeckInstaller = Join-Path (Split-Path -Parent $PSScriptRoot) "HubDeck\install_plugin.py"
+        if (Test-Path -LiteralPath $HubDeckInstaller -PathType Leaf) {
+            & $VenvPython -E -s -B $HubDeckInstaller --upgrade-existing
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "HubDeck plugin update failed. Run Install-TV-Plugin.cmd after setup."
+            }
+        }
         Write-Step "Starting the controller"
         Remove-Item $StatusPath -Force -ErrorAction SilentlyContinue
         $CandidateProcess = Start-Process -FilePath $VenvPythonW -ArgumentList "`"$ControllerPath`"" -WorkingDirectory $AppDir -PassThru

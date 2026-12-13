@@ -1,8 +1,13 @@
-# Use MasterHUB without changing HubDeck profiles
+# Samsung TV Controller for MasterHUB
 
-For individually assignable actions such as brightness, contrast and picture
-mode, see the [Samsung TV plugin](SamsungTV/README.md). The instructions below
-are for the optional observer of the original volume dial. The two can coexist.
+There is **one** [HubDeck plugin](SamsungTV/README.md) for macOS and Windows.
+It sends named gestures to Samsung TV Controller. Optional IP Remote pairing,
+transport selection and fallback happen in the [controller](../controller/README.md).
+For assigned knobs and keys, use the plugin installer. The optional observer
+below is for keeping HubDeck's original Now Playing dial or an unassigned
+knob; it is not a second plugin.
+
+## Observe the original volume dial
 
 Install the updated Samsung TV Controller with integrated volume enabled. Run
 [Configure-macOS.command](Configure-macOS.command) or

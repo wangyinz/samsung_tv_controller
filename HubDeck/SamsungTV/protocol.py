@@ -42,18 +42,21 @@ def manifest(windows):
         opts = CATALOG[key]
         params = [{"key": "control", "label": "Control", "type": "select",
                    "default": next(iter(opts)), "options": [list(pair) for pair in opts.items()]}]
+        if key == "picture":
+            params.append({"key": "target", "label": "If TV control is unavailable", "type": "select",
+                           "default": "auto", "options": [["auto", "Use computer if supported"], ["tv", "TV only"]]})
         if STEP_LIMIT[key] > 1:
             params.append({"key": "step", "label": "Step per tick", "type": "number",
                            "min": 1, "max": STEP_LIMIT[key], "default": 1})
         actions.append(dict(id=key, name=title, description=description, icon=icon,
                             inputs=["press"] if key == "button" else ["turn", "press"], params=params))
-    add("picture", "TV picture", "Adjust the TV itself. IP Remote uses panel backlight for brightness. Press to read.", "sun")
+    add("picture", "TV picture", "Prefer IP Remote, then DDC or UPnP. Auto can use computer brightness, contrast or RGB. Press to read.", "sun")
     add("desktop", "Computer picture", "Adjust this computer's HDMI output only. Press to read. Use Reset computer picture to undo.", "monitor")
     add("mode", "TV mode & source", "Turn to preview the TV's choices. Press to apply the shown choice.", "settings")
-    add("ipMode", "IP Remote modes", "Turn to preview candidate values. Press to apply and verify. Model and signal dependent.", "settings")
+    add("ipMode", "Advanced TV modes", "Extra settings need IP Remote. Picture, sound and input use the same automatic routing as TV mode & source.", "settings")
     add("rocker", "TV remote dial", "Turn for relative steps. Use Left / right on a TV settings slider; press for OK.", "volume-2")
     add("button", "TV button", "Send one command through Samsung TV Controller.", "tv")
-    return dict(id=PLUGIN_ID, name="Samsung TV Controller", version="1.0.0",
+    return dict(id=PLUGIN_ID, name="Samsung TV Controller", version="1.1.0",
                 command="cmd.exe /d /c launch.cmd" if windows else "./launch",
                 permissions=["files", "network"], actions=actions)
 

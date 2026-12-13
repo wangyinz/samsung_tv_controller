@@ -3736,6 +3736,7 @@ def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
     mutex = None
     controller = None
     plugin = None
+    console = None
     input_window = None
     volume_hook = None
     native_stop = threading.Event()
@@ -3754,6 +3755,14 @@ def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
             # Wait for fresh local hardware input before any idle Picture Off.
             controller.next_off_attempt = float("inf")
         controller.start_authorization_monitor()
+        if (APP_DIR / "remote_service.py").is_file():
+            try:
+                import remote_service
+                console = remote_service.start(controller, config, APP_DIR, lambda: (
+                    not controller._stop.is_set() and not controller.is_picture_off()
+                    and hdmi_target_connected(config)), logger)
+            except Exception as exc:
+                logger.warning("Controller console unavailable (%s)", type(exc).__name__)
         if (APP_DIR / "hubdeck-plugin.enabled").is_file():
             try:
                 from hubdeck_tv.bridge import start
@@ -3844,6 +3853,8 @@ def run_daemon(config: dict, *, suppress_startup_idle: bool = False) -> int:
         return 1
     finally:
         native_stop.set()
+        if console:
+            console.close()
         if plugin:
             plugin.close()
         if volume_hook is not None:

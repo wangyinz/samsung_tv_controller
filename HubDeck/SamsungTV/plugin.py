@@ -32,7 +32,10 @@ def decode(event):
     ticks = event.get("ticks") if kind == "dialRotate" else 0
     if (kind == "dialRotate" and not ticks) or not validate(action, control, ticks, step):
         return None
-    return dict(context=context, action=action, control=control, step=step, ticks=ticks, at=time.time())
+    target = settings.get("target", "auto") if action == "picture" else "auto"
+    if target not in ("auto", "tv"):
+        return None
+    return dict(context=context, action=action, control=control, step=step, ticks=ticks, at=time.time(), target=target)
 
 
 class Gestures:
@@ -47,7 +50,7 @@ class Gestures:
                 prev = self.items[-1]
                 if (prev["ticks"] and 0 <= job["at"] - prev["at"] < .14
                         and job["at"] - prev["first"] < .45 and
-                        all(job[k] == prev[k] for k in ("context", "action", "control", "step"))):
+                        all(job[k] == prev[k] for k in ("context", "action", "control", "step", "target"))):
                     job["ticks"] = max(-32, min(32, job["ticks"] + prev["ticks"]))
                     job["first"] = prev["first"]
                     self.items.pop()

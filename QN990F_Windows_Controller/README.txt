@@ -164,10 +164,11 @@ Automatic idle behavior:
 
 Volume keys:
     Optional Samsung IP Remote: install from the full distribution, then
-    right-click the tray icon > Samsung IP Remote... and choose Pair. Approve
+    right-click the tray icon > TV controls and pairing... and choose Pair. Approve
     the prompt on the intended TV. Inspect checks the current mode without
-    changing settings. Restart Controller after pairing and update the HubDeck
-    plugin if installed. See IPRemote\README.md for manual operation.
+    changing settings. The controller uses its saved TV address. Use option
+    10 only for a cloud TV without one. Enabled plugins update in place.
+    See controller\README.md for manual operation.
     For assignable MasterHUB picture, mode and remote controls, see the
     repository's HubDeck\SamsungTV\README.md and HubDeck\Install-TV-Plugin.cmd.
     For a Cooler Master MasterHUB running HubDeck, run the repository's

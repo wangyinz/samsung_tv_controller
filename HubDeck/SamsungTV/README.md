@@ -7,18 +7,18 @@ can stay exactly as they are. Setup never writes a HubDeck profile.
 
 ## Install or update
 
-1. Install or update Samsung TV Controller from the same checkout on each
-   computer. Use `QN990F_macOS_Controller/INSTALL.command` or
-   `QN990F_Windows_Controller/INSTALL-ME.cmd`. Confirm the HDMI binding. Start
-   HubDeck at least once. The plugin uses the controller's existing Python,
-   active TV client, authorization and per-user settings. It needs no TV login.
-2. Run [Install-TV-Plugin.command](../Install-TV-Plugin.command) on Mac or
-   [Install-TV-Plugin.cmd](../Install-TV-Plugin.cmd) on Windows. Install on the
-   same user account as the controller. The script installs one native plugin,
-   a matching controller adapter and a marker that enables its mailbox.
-3. When the picture is on, restart **Samsung TV Controller** from its status
-   menu. Fully quit HubDeck from the tray/menu and reopen it so it loads the
-   manifest. Closing just the window does not reload plugins.
+1. Update the [TV controller](../../README.md#installation) from the complete
+   distribution. Keep the platform directory, `controller/` and `HubDeck/`
+   together. The platform installer refreshes this plugin in place if it is
+   already installed and enabled. Its ID and existing action IDs do not change.
+2. **New installation only:** open HubDeck at least once, then run
+   [Install-TV-Plugin.command](../Install-TV-Plugin.command) on Mac or
+   [Install-TV-Plugin.cmd](../Install-TV-Plugin.cmd) on Windows. Restart the
+   TV controller with the picture on. The plugin uses the controller's current
+   TV and never requests a TV address, password or token.
+3. Fully quit and reopen HubDeck after installing or updating. If you want
+   local IP control, choose **TV controls and pairing…** in the controller's
+   status menu. Pairing is optional and takes effect without restarting.
 4. In HubDeck select a knob in the desired profile. Under **What should it do?**
    choose **Samsung TV Controller**, pick an action, then choose **Control**.
    Start with **Step per tick = 1**. A short message on the round dial shows
@@ -32,27 +32,26 @@ can stay exactly as they are. Setup never writes a HubDeck profile.
 | 2 | TV picture | Contrast | Read the hardware value without changing it |
 | 3 | TV mode & source | Picture mode | Apply the previewed mode, or show the reported mode |
 
-**Press each picture knob before turning it.** With [IP Remote](../../IPRemote/README.md)
-paired, the original **TV picture → Brightness** now reads and adjusts panel
-backlight. Choose **Shadow detail** for the old protocol's brightness parameter.
-Contrast, sharpness, saturation, tint and BT.1886 gamma also use local IP
-control. A mode restriction or unconfirmed IP write is reported; it never
-causes a second picture adjustment through DDC, UPnP or a computer color curve.
-After an update, run the plugin installer again and restart the controller
-and HubDeck to load both halves. Existing assignments are retained.
+**Press a picture knob to read without changing anything.** The controller
+prefers [IP Remote](../../controller/README.md) for paired settings. After a LAN
+failure it temporarily skips that address and tries it again automatically.
+An unsupported or unreachable IP path can use DDC/CI and bound UPnP for
+equivalent settings. If no hardware reader is available, the default **Use
+computer if supported** allows brightness, contrast and RGB to adjust the
+computer output. The dial labels these offsets **PC**. Select **TV only** to
+prevent software fallback. Computer offsets are never copied into the TV.
+A mode restriction, a lost HDMI connection or an ambiguous write stops the
+operation; no other backend receives a second adjustment.
 
-Without IP Remote, if HubDeck says
-`no TV control`, that setting did not return a valid hardware range and value.
-Try **Computer picture** for that knob, or use **TV remote dial → Left / right**
-with the corresponding TV menu slider selected. The latter acts on whatever is
-currently highlighted; it does not navigate settings automatically.
+Sharpness, saturation, tint and shadow detail are not simulated by changing
+unrelated software settings. If necessary, select a slider in the TV's own
+menu and turn **TV remote dial → Left / right**.
 
 ## Actions
 
-- **TV picture** changes a TV setting only after a supported read. The available
-  hardware paths are below. Values use the device's own range and step. Writes
-  are read back and are not retried through another path after an uncertain
-  result. This is separate from SmartThings picture modes.
+- **TV picture** uses a live hardware read and checks the result of any
+  write. Brightness maps to panel backlight; Shadow detail maps to Samsung's
+  older brightness field. Hardware limits depend on the model and path.
 - **Computer picture** adjusts the bound output's RGB transfer table, not the
   TV menus or other HDMI sources. Brightness, contrast, midtones, warmth and
   individual red/green/blue adjustments are relative to the calibration captured
@@ -61,18 +60,15 @@ currently highlighted; it does not navigate settings automatically.
   table. Normal controller shutdown attempts a restore if the display and table
   still match. A display-mode change, HDR, driver or other calibration app may
   override or reject a curve. A new external table is not overwritten on reset.
-- **TV mode & source** reads the TV's SmartThings mode and source lists. Turn to
-  preview a picture mode, sound mode or input source. Press **within eight
-  seconds** to apply. The controller checks the list again before it sends
-  anything. Available modes can depend on the input, game mode and HDR. A
-  cloud receipt confirms the command was submitted, not the panel's response.
-- **IP Remote modes** works locally with an approved IP pairing. Turn to
-  preview, press within eight seconds to commit. A press without a preview
-  reads the current mode. If another remote changes the mode before the press,
-  the old choice is discarded. Color tone, motion, contrast enhancement,
-  energy settings, peak brightness, HDR tone mapping, speaker, source and
-  picture/sound mode use candidate lists, not guaranteed device options.
-  Non-cloud installations also route **TV mode & source** here.
+- **TV mode & source** previews picture mode, sound mode or input. A paired
+  controller tries IP Remote first; with no local access it uses the TV's
+  SmartThings lists when available. Press within eight seconds to confirm.
+  A preview stays on its original transport. If that transport disappears,
+  preview again rather than applying the same index to a different list.
+- **Advanced TV modes** (formerly **IP Remote modes**) uses the same routing for
+  common modes. Additional settings such as color tone, motion, HDR tone mapping
+  and power saving require local IP support. The TV may reject a candidate in
+  the current input mode. The existing action ID is preserved.
 - **TV remote dial** offers TV volume (press: mute), channel (channel list),
   left/right or up/down (OK), previous/next track (pause), and rewind/fast
   forward (play). These are explicit TV commands, not Mac/Windows mixer

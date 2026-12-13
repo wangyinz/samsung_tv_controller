@@ -1,6 +1,11 @@
-# Samsung IP Remote for Windows and macOS
+# Samsung TV Controller: shared connection service
 
-Control a compatible Samsung TV over the local network. Commands use HTTPS
+This is controller code, not a second MasterHUB plugin. The [HubDeck
+plugin](../HubDeck/SamsungTV/README.md) only sends gestures. The normal
+console sends typed requests to the running controller over an authenticated
+local pipe (Windows) or Unix socket (macOS). The daemon owns the connected
+TV, checks HDMI and picture state, and stores the TV authorization.
+An optional IP Remote transport controls compatible Samsung TVs locally. Commands use HTTPS
 JSON-RPC, not the Tizen WebSocket on port 8002 or the SmartThings cloud.
 The console, TV controller and HubDeck adapter share one Python implementation.
 No Home Assistant installation, Samsung account or serial adapter is needed
@@ -22,7 +27,7 @@ the selected picture mode, power saving or external audio output.
    and enable **Power On with Mobile** and **IP Remote**. Use normal viewing,
    not Art Mode or standby, during pairing. The default port is **1516**.
    Select **1515** explicitly for an older TV that uses that port.
-3. Choose one setup below. Select **1 Pair**, approve on the **intended TV**,
+3. In the controller select **1 Pair**, approve on the **intended TV**,
    then check the displayed address, device information (if reported) and
    current state before saving. Cancel if another TV answered. No picture,
    volume, power or input command runs as part of pairing.
@@ -35,13 +40,19 @@ the selected picture mode, power saving or external audio output.
 
 ### Integrated setup (keyboard, status menu and HubDeck)
 
-Extract the entire distribution. Keep the `IPRemote`, `HubDeck` and platform
+Extract the entire distribution. Keep the `controller`, `HubDeck` and platform
 directories side by side. Install or update [Samsung TV Controller](../README.md)
 normally. Retain LAN WebSocket or SmartThings as the Picture Off transport.
-With the bound HDMI TV awake, right-click **TV → Samsung IP Remote…**, or run
+With the bound HDMI TV awake, right-click **TV → TV controls and pairing…**, or run
 [IP-Remote.cmd](IP-Remote.cmd) / [IP-Remote.command](IP-Remote.command).
-Choose **Restart Controller** after pairing or forgetting. Opening the console
-does not cause a pairing prompt or send a TV command.
+The controller chooses the local address. It reuses its LAN setting, a
+saved pairing for the same TV or a bound UPnP renderer address. A cloud
+device ID alone cannot identify a private IP. If none is known, you can
+skip pairing. To add local control later select **10 Set controller LAN
+address** once on a SmartThings installation. This address is scoped to
+the selected TV and HDMI binding. Choose Pair after saving it. No address
+is accepted from a plugin. The controller switches pairing immediately;
+opening the console does not initiate a connection or send a TV command.
 
 The integrated console requires the controller to be running with the matching
 physical TV connected and its picture marked awake. Pair each computer locally.
@@ -52,8 +63,8 @@ system-volume ceiling / TV floor remain in force. Relative key batches use the
 live TV level; a stale cloud level is not sent back as the basis for a new IP
 write. The tray and menu display the level independently read back from IP Remote.
 
-Re-run the [HubDeck plugin installer](../HubDeck/SamsungTV/README.md) and
-restart HubDeck and the controller after upgrading. No profile is edited.
+An enabled [HubDeck plugin](../HubDeck/SamsungTV/README.md) updates in place
+with the controller. Reopen HubDeck after upgrading. No profile is edited.
 Suggested MasterHUB layout:
 
 | Control | Action | Parameter |
@@ -61,28 +72,27 @@ Suggested MasterHUB layout:
 | Knob 1 | TV picture | Brightness (panel backlight) |
 | Knob 2 | TV picture | Contrast |
 | Knob 3 | TV picture | Shadow detail or Sharpness |
-| Optional knob | IP Remote modes | Color tone, HDR tone mapping, or another supported mode |
+| Optional knob | Advanced TV modes | Color tone, HDR tone mapping, or another supported mode |
 
 Press a picture knob to read. Turn it for bounded, relative adjustments.
 For a mode, turn to preview and press within eight seconds to apply. An
-intervening change cancels the preview. The usual **TV mode & source**
-action keeps SmartThings' reported lists when available. **IP Remote modes**
-offers local candidates; not every option will work on every model.
-**Computer picture** remains a separate action. A failed IP picture adjustment
-never silently changes computer output, sends arrow keys or retries via DDC.
+intervening change cancels the preview. Common modes use IP Remote and fall back to SmartThings when unavailable.
+The advanced options require IP Remote. Picture controls try IP, DDC and
+bound UPnP before an optional computer fallback for brightness, contrast
+and RGB. Use **TV only** to forbid computer adjustments. A write that may
+already have reached the TV is never repeated.
 No new mode takes over Now Playing or faders.
 
 ### Stand-alone manual console
 
 For a machine without the background controller, use Python 3.9 or later.
-The launchers use the manual profile when the controller runtime is absent.
-If the controller is installed but you want an independent console, pass
+The launchers require a running controller. Only for independent diagnostics, pass
 `--standalone` explicitly. This profile does not control the background service,
 does not require a computer HDMI connection, and is **not shared** with the
 HDMI-bound profile. It operates only on explicit commands, without idle,
 keyboard or HubDeck listeners.
 
-From the `IPRemote` folder:
+From the `controller` folder:
 
 ```sh
 # macOS
@@ -100,7 +110,8 @@ the command name each time. Substitute the actual TV address.
 
 ```text
 ip_remote_cli.py controls
-ip_remote_cli.py pair 192.168.1.50 --port 1516
+ip_remote_cli.py pair
+ip_remote_cli.py --standalone pair 192.168.1.50 --port 1516
 ip_remote_cli.py status device
 ip_remote_cli.py status tv
 ip_remote_cli.py status video
@@ -156,7 +167,7 @@ the physical result.
   can fall back to existing volume sources. An IP setting blocked by the current
   mode is reported, not retried by changing the picture mode.
 - If the console works but HubDeck does not, check that you paired the
-  integrated profile, restarted the controller and updated the plugin. If only
+  integrated profile and reopened HubDeck after updating the plugin. If only
   a subset works, compare `inspect` in the exact input and HDR mode in use.
   The regular controller log is bounded. No pairing response body is logged.
 

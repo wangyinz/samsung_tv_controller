@@ -214,8 +214,8 @@ cp "$SCRIPT_DIR/QN990FController.py" "$CONTROLLER"
 cp "$SCRIPT_DIR/volume_readback.py" "$APP_DIR/volume_readback.py"
 cp "$SCRIPT_DIR/teams_audio.py" "$APP_DIR/teams_audio.py"
 cp "$SCRIPT_DIR/hubdeck_media.py" "$APP_DIR/hubdeck_media.py"
-if [[ -f "$SCRIPT_DIR/../IPRemote/samsung_ip_remote.py" ]]; then
-  cp "$SCRIPT_DIR/../IPRemote/"{samsung_ip_remote.py,ip_remote_cli.py,IP-Remote.command} "$APP_DIR/"
+if [[ -f "$SCRIPT_DIR/../controller/samsung_ip_remote.py" ]]; then
+  cp "$SCRIPT_DIR/../controller/"{samsung_ip_remote.py,remote_service.py,ip_remote_cli.py,IP-Remote.command} "$APP_DIR/"
   chmod 755 "$APP_DIR/IP-Remote.command"
 fi
 if [[ -f "$SCRIPT_DIR/../HubDeck/native_turns.py" ]]; then
@@ -542,6 +542,11 @@ if ! [[ "$ANSWER" =~ ^[Yy]$ ]]; then
   echo "You can retest later with:"
   printf '  "%s" "%s" --test\n' "$PYTHON" "$CONTROLLER"
   exit 2
+fi
+
+if [[ -f "$SCRIPT_DIR/../HubDeck/install_plugin.py" ]]; then
+  "$PYTHON" -E -s -B "$SCRIPT_DIR/../HubDeck/install_plugin.py" --upgrade-existing ||
+    echo "HubDeck plugin update failed. Run Install-TV-Plugin.command after setup." >&2
 fi
 
 step "Installing the per-user LaunchAgent"
