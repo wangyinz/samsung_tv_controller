@@ -22,10 +22,11 @@ and the active profile. It verifies the binding before and after a turn and
 discards old input across restarts, sleep and profile changes. No TV credentials
 are given to HubDeck. HubDeck 0.2.5 has one WebSocket recipient for public API
 events. The observer waits if another WebSocket client is already connected;
-ordinary HTTP clients and the HubDeck CLI use a different port. If another API
-client takes the recipient while the observer is running, it yields instead of
-repeatedly taking it back. After that client is finished, a HubDeck restart or
-disabling and re-enabling observation can resume delivery.
+ordinary HTTP clients and the HubDeck CLI use a different port. If HubDeck
+stalls while the hardware reconnects, the observer discards pending turns and
+requests a fresh profile when replies resume. If the connection stays silent,
+it reconnects automatically once no other WebSocket client is using the port.
+Turns made during the interruption are not replayed.
 
 Choose **Disable** in the same utility to stop observation. For a noninteractive
 setup use the controller's Python to run `native_setup.py enable` (Mac),

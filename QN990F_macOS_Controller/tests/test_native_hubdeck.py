@@ -4,6 +4,7 @@ import json
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -141,3 +142,69 @@ class StockHubDeckTests(unittest.TestCase):
         self.assertEqual((self.profiles / "profile1.json").read_bytes(), original)
         with self.assertRaises(ValueError):
             setup.windows_control("Fader 5")
+
+    def listen(self, events, *, slot_free=()):
+        # Exercise the real read loop with a simulated local transport and clock.
+        # No event is posted to HubDeck or to a real TV.
+        clock = [10.]
+        events = iter(events)
+        class Timeout(Exception):
+            pass
+        def receive():
+            elapsed, message = next(events)
+            clock[0] += elapsed
+            if message is None:
+                raise Timeout()
+            return json.dumps(message) if message else ""
+        ws = mock.Mock()
+        ws.recv.side_effect = receive
+        transport = SimpleNamespace(WebSocket=lambda: ws, WebSocketTimeoutException=Timeout)
+        sock = mock.MagicMock()
+        sock.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 48888)
+        observer = turns.NativeTurns(self.profiles.parent, None, self.deliver,
+                                     SimpleNamespace(is_set=lambda: False), mock.Mock())
+        observer.hub = self.profiles
+        (observer.hub / "profiles").mkdir(exist_ok=True)
+        (observer.hub / "profiles/profile1.json").write_bytes((self.profiles / "profile1.json").read_bytes())
+        observer.mode = lambda: "stock-volume"
+        fake_time = SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0])
+        with mock.patch.object(turns, "websocket", transport), mock.patch.object(turns, "time", fake_time), \
+             mock.patch.object(turns.socket, "create_connection", return_value=sock), \
+             mock.patch.object(turns, "available_listener", side_effect=slot_free) as available:
+            reconnect = observer._listen(47777, "test-only", "stock-volume")
+        ws.close.assert_called_once()
+        return reconnect, available
+
+    def test_delayed_reply_after_hardware_reconnect_resumes_without_replaying_turns(self):
+        def tick(n):
+            return {"event": "input", "kind": "turn", "control": "dial", "value": n}
+        reconnect, available = self.listen([
+            (.01, self.state), (.1, tick(3)), (2.1, None), (.01, tick(5)), (.2, self.state),
+            (.01, tick(4)), (.01, self.state), (.1, tick(-1)), (.01, self.state), (.01, "")])
+        self.assertFalse(reconnect)
+        available.assert_not_called()
+        self.deliver.assert_called_once_with(mock.ANY, "dial", -1)
+
+    def test_silent_socket_reconnects_once_another_client_leaves(self):
+        reconnect, available = self.listen([(1., None)] * 15, slot_free=[False, True])
+        self.assertTrue(reconnect)
+        self.assertEqual(available.call_args_list, [mock.call(47777, 48888)] * 2)
+        self.deliver.assert_not_called()
+
+    def test_silent_socket_with_no_other_client_reconnects_after_grace(self):
+        reconnect, available = self.listen([(1., None)] * 5, slot_free=[True])
+        self.assertTrue(reconnect)
+        available.assert_called_once_with(47777, 48888)
+        self.deliver.assert_not_called()
+
+    def test_macos_listener_check_excludes_both_ends_of_only_our_socket(self):
+        active = (b"p11\ncpython3.12\nf4\nn127.0.0.1:48888->127.0.0.1:47777\nTST=ESTABLISHED\n"
+                  b"p22\nchubdeck\nf5\nn127.0.0.1:47777\nTST=LISTEN\n"
+                  b"f6\nn127.0.0.1:47777->127.0.0.1:48888\nTST=ESTABLISHED\n")
+        result = SimpleNamespace(returncode=0, stderr=b"", stdout=active)
+        with mock.patch.object(turns.sys, "platform", "darwin"), \
+             mock.patch.object(turns.subprocess, "run", return_value=result):
+            self.assertFalse(turns.available_listener(47777))
+            self.assertTrue(turns.available_listener(47777, 48888))
+            result.stdout += b"f9\nn127.0.0.1:47777->127.0.0.1:49999\nTST=ESTABLISHED\n"
+            self.assertFalse(turns.available_listener(47777, 48888))

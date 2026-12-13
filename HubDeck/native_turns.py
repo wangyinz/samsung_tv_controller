@@ -18,6 +18,9 @@ except ImportError:  # Optional observer; other controls must keep working.
 ROTARY = re.compile(r"(?:dial(?:\.\d+)?|(?:knobs|rollers)\.\d+)\Z")
 PROFILE = re.compile(r"[a-zA-Z0-9_-]{1,100}\Z")
 TTL = .75
+STATE_TIMEOUT = 2.0
+REPLY_GRACE = 3.0
+BUSY_RECHECK = 10.0
 
 
 def is_system_turn(binding):
@@ -92,23 +95,43 @@ class TurnSession:
                 self.next_check = 0.
 
 
-def available_listener(port):
+def available_listener(port, client_port=None):
     # HubDeck 0.2.5 has a single WS recipient named "api". Do not take a
-    # possibly occupied slot. HTTP clients (including its CLI) use another port.
+    # possibly occupied slot. When recovering, exclude only our own connection.
     if sys.platform == "win32":
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         script = (f"$r=@(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort {int(port)} "
-                  "-ErrorAction SilentlyContinue); if ($r | Where-Object State -eq Established) {exit 1}; "
+                  "-ErrorAction SilentlyContinue); "
+                  "if ($r | Where-Object { $_.State -eq 'Established' -and "
+                  f"$_.RemotePort -ne {int(client_port or 0)}" + " }) {exit 1}; "
                   "$l=@($r | Where-Object State -eq Listen); "
                   "if ($l.Count -eq 1 -and (Get-Process -Id $l[0].OwningProcess -ErrorAction SilentlyContinue).ProcessName "
                   "-eq 'hubdeck') {exit 0}; exit 1")
         return subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
                               capture_output=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW).returncode == 0
-    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", f"-iTCP@127.0.0.1:{port}", "-FpcT"],
+    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", f"-iTCP@127.0.0.1:{port}", "-FpcnT"],
                             capture_output=True, timeout=3)
-    fields = result.stdout.splitlines()
-    return (result.returncode == 0 and not result.stderr and b"TST=ESTABLISHED" not in fields
-            and b"TST=LISTEN" in fields and b"chubdeck" in [f.lower() for f in fields])
+    if result.returncode or result.stderr:
+        return False
+    own = set()
+    if client_port is not None:
+        # lsof lists the same connection from both the client and server ends.
+        server, client = f"127.0.0.1:{port}", f"127.0.0.1:{client_port}"
+        own = {f"{server}->{client}", f"{client}->{server}"}
+    name = command = ""
+    listening = False
+    for field in result.stdout.decode(errors="replace").splitlines():
+        if field.startswith("c"):
+            command = field[1:].lower()
+        elif field.startswith("f"):
+            name = ""
+        elif field.startswith("n"):
+            name = field[1:]
+        elif field == "TST=ESTABLISHED" and name not in own:
+            return False
+        elif field == "TST=LISTEN" and command == "hubdeck":
+            listening = True
+    return listening
 
 
 class NativeTurns:
@@ -135,21 +158,35 @@ class NativeTurns:
                 ws.connect(f"ws://127.0.0.1:{port}", socket=sock, timeout=2, redirect_limit=0)
                 ws.settimeout(.25)
                 ws.send(json.dumps({"event": "register", "plugin": "api", "token": token}))
-                session = TurnSession(self.hub / "profiles", self.deliver,
-                                      None if mode == "stock-volume" else mode)
-                ready = yielded = False
+                def new_session():
+                    return TurnSession(self.hub / "profiles", self.deliver,
+                                       None if mode == "stock-volume" else mode)
+
+                session = new_session()
+                ready = False
+                probe_at = None
                 last_wall = time.time()
                 while not self.stop.is_set() and self.mode() == mode:
                     now, wall = time.monotonic(), time.time()
                     if not 0 <= wall - last_wall <= 3:
-                        return  # Drop socket buffers across sleep or a stalled observer.
+                        return True  # Drop socket buffers across sleep or a stalled observer.
                     last_wall = wall
-                    if not yielded and session.sent is not None and now - session.sent > 2:
-                        # A newer API client may have taken the slot. Do not re-register
-                        # or close its upstream recipient by closing our socket immediately.
-                        yielded = True
-                        self.log.info("HubDeck native turns paused: no reply from the API recipient")
-                    if not yielded and session.request(now):
+                    if probe_at is None and session.sent is not None and now - session.sent >= STATE_TIMEOUT:
+                        # A module reconnect can stall HubDeck's engine without
+                        # disconnecting its WebSocket. Never replay turns from that stall.
+                        session = new_session()
+                        ready = False
+                        probe_at = now + REPLY_GRACE
+                        self.log.info("HubDeck state reply delayed; discarding pending turns")
+                    if probe_at is not None and now >= probe_at:
+                        # Closing the old socket can deregister a newer API
+                        # consumer, so wait until our socket is the only one.
+                        if available_listener(port, sock.getsockname()[1]):
+                            self.log.info("HubDeck state still missing; reconnecting native turn observer")
+                            return True
+                        probe_at = time.monotonic() + BUSY_RECHECK
+                        last_wall = time.time()
+                    if probe_at is None and session.request(now):
                         ws.send('{"event":"getState"}')
                     try:
                         raw = ws.recv()
@@ -157,11 +194,19 @@ class NativeTurns:
                         continue
                     if not raw:
                         return
-                    if yielded or not isinstance(raw, str) or len(raw) > 1024 * 1024:
+                    if not 0 <= time.time() - last_wall <= 3:
+                        return True
+                    if not isinstance(raw, str) or len(raw) > 1024 * 1024:
                         continue
                     msg = json.loads(raw)
                     if isinstance(msg, dict) and msg.get("event") == "error":
                         raise ValueError("HubDeck refused API registration")
+                    if probe_at is not None:
+                        if isinstance(msg, dict) and msg.get("event") == "state":
+                            # This is the overdue reply. Obtain a fresh baseline
+                            # before accepting new input on the same connection.
+                            probe_at = None
+                        continue
                     session.receive(msg, time.monotonic())
                     if not ready and session.view:
                         ready = True
@@ -176,6 +221,7 @@ class NativeTurns:
             return
         warned = None
         while not self.stop.is_set():
+            delay = 10
             try:
                 mode = self.mode()
                 if mode and (self.hub / "api-port").is_file():
@@ -186,7 +232,8 @@ class NativeTurns:
                         token = (self.hub / "api-token").read_text().strip()
                         if len(token) < 16:
                             raise ValueError("HubDeck API not ready")
-                        self._listen(port, token, mode)
+                        if self._listen(port, token, mode):
+                            delay = 1
                         warned = None
                     elif warned != "busy":
                         warned = "busy"
@@ -195,4 +242,4 @@ class NativeTurns:
                 if warned != type(exc).__name__:
                     warned = type(exc).__name__
                     self.log.info("HubDeck native turns unavailable (%s); will retry", warned)
-            self.stop.wait(10)
+            self.stop.wait(delay)
