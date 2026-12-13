@@ -18,8 +18,12 @@ monitor.
 
 ## Features
 
+- Optional [Samsung IP Remote](IPRemote/README.md) for hardware brightness,
+  contrast, sharpness, shadow detail, sound and more, with a read-only capability
+  check. Use it with the background controller and MasterHUB or as an independent
+  manual console. These IP commands are model-dependent and simulator-tested.
 - Global, configurable `Picture Off` hotkey.
-- Mandatory local HDMI binding: TV commands are blocked unless this computer
+- Mandatory local HDMI binding for background control: commands are blocked unless this computer
   detects the configured TV as a connected physical HDMI display.
 - Automatic picture restore after qualifying keyboard or mouse input.
 - Pointer movement alone is ignored by default on both platforms to prevent
@@ -86,6 +90,7 @@ settings. Reports for additional models are welcome.
 | --- | --- | --- |
 | Direct LAN WebSocket | Yes | Yes |
 | SmartThings cloud | Yes | Yes |
+| Samsung IP Remote (local HTTPS, separate on-screen pairing) | Yes | Yes |
 | Optional integrated system/TV volume keys | Yes | Yes |
 | Default hotkey | `Control+Command+P` | `Ctrl+Alt+P` |
 | Intentional input wake | Keyboard, mouse button, or wheel | Keyboard, mouse button, or wheel |
@@ -95,7 +100,7 @@ settings. Reports for additional models are welcome.
 | Media/presentation protection | macOS display power assertions | Windows `ES_DISPLAY_REQUIRED` |
 | Background startup | Per-user LaunchAgent | Per-user Startup shortcut |
 | Status UI | Menu-bar item (`TV`, `TV!`, `TV×`) | TV icon with `!` attention / `×` stopped badges |
-| Exact TV-volume slider | SmartThings | SmartThings |
+| Exact TV-volume slider | IP Remote or SmartThings | IP Remote or SmartThings |
 | Elevated privileges | Not required | Not required for the controller; the installer may use `winget` to install a missing user-scoped Python runtime |
 
 The macOS controller uses IOHID matching only for the standard scroll-wheel,
@@ -171,6 +176,16 @@ accounts. In testing, token rotation under the same Samsung account invalidated
 the other computer's otherwise separate CLI authorization.
 
 ## Installation
+
+For a stand-alone manual remote, unpack the [IPRemote](IPRemote/README.md)
+folder and launch `IP-Remote.cmd` or `IP-Remote.command` with Python 3.9+
+available. No Samsung account or background installation is needed for that
+console. For integration, extract the **whole** distribution before running the
+platform installer, keeping `IPRemote`, `HubDeck` and the controller folder
+next to one another. Right-click **TV → Samsung IP Remote…** to pair the LAN
+channel after setup. It is off until explicitly paired. Run **Inspect controls**
+before trying a setting. Restart the controller after pairing or forgetting.
+Update the [HubDeck plugin](HubDeck/SamsungTV/README.md) separately if used.
 
 Download or clone the repository and keep all files in the selected platform
 directory together.
@@ -252,7 +267,7 @@ to enable or disable it; an upgrade keeps the current choice when the prompt is
 left blank.
 
 - On Windows, `Volume Up` changes system volume until it is full, then sends TV
-  volume-up. In SmartThings mode, `Volume Down` lowers TV volume to the configured
+  volume-up. With SmartThings or IP Remote, `Volume Down` lowers TV volume to the configured
   floor before resuming normal system-volume reduction.
 - On macOS, the TV receives volume keys only when the current output has no
   adjustable system volume and its normalized physical Core Audio identity matches
@@ -276,7 +291,8 @@ left blank.
   steps cancel; larger bursts are split at [ten commands per request](https://developer.smartthings.com/docs/getting-started/rate-limits).
   A partial or ambiguous response is never replayed.
 - When the bound HDMI TV is first detected (including daemon startup) or
-  reconnects, SmartThings mode requests a device refresh, then reads the TV's
+  reconnects, a paired IP Remote is read first. Without a local reading,
+  SmartThings mode requests a device refresh, then reads the TV's
   reported volume. While awake, periodic sync runs every 30 seconds by default
   (`tv_volume_refresh_seconds` in `config.json`, minimum 30). It checks the
   local HDMI and UPnP readers first, then requests a SmartThings refresh if
@@ -289,9 +305,9 @@ left blank.
   Coincident connect, timer, menu and write requests share a read cycle. The
   five-minute menu-only cooldown does not delay connection or periodic sync.
   A refresh requests a report; it never sets the volume.
-- The Samsung LAN remote sends relative volume keys. Optional DDC/UPnP readers
-  can display an actual level, but the absolute-write and Windows TV-floor
-  features still require SmartThings.
+- The original Samsung LAN WebSocket sends relative keys. IP Remote can add
+  absolute volume, immediate readback and the Windows TV floor to that mode.
+  DDC/UPnP volume readers by themselves cannot set an absolute target.
 
 Pointer movement alone is disabled as a wake source on both platforms by
 default. Advanced users can set `enable_mouse_move_wake` to `true` in
@@ -349,14 +365,16 @@ reconnection, the slider shows an unknown level and can still set an exact targe
 After two minutes without a reliable baseline, media keys use a relative TV step
 where allowed; Windows leaves Volume Down to the system when it cannot verify
 a positive TV floor, and requests a baseline for subsequent keys. An unsent
-increase can still be canceled by a decrease. Exact values require SmartThings and the TV's `audioVolume` capability;
-LAN mode displays an explanation in place of an active slider.
+increase can still be canceled by a decrease. Exact values require a working
+IP Remote volume control or SmartThings with the TV's `audioVolume` capability.
 
 ### Reading the actual TV volume
 
 The Mac and Windows menus identify the source of a reading. The background
-reader runs independently of keyboard input. Connection sync starts with
-SmartThings refresh/read. Periodic, menu-only and post-write checks try the
+reader runs independently of keyboard input. A paired **IP Remote** gets first
+priority for all reads and backs off for 30 seconds after a failed read.
+Otherwise connection sync starts with SmartThings refresh/read. Periodic,
+menu-only and post-write checks try the
 local paths first and request a SmartThings refresh if they cannot provide a
 fresh report. Reads are suspended while disconnected or in Picture Off; an
 overdue sync resumes when the bound TV is awake.
@@ -383,14 +401,14 @@ overdue sync resumes when the bound TV is awake.
    fresh status can satisfy the check without a refresh. A command receipt
    alone is never taken as a volume measurement.
 
-A failed direct reader backs off for five minutes. An unchanged direct reading
+A failed DDC or UPnP reader backs off for five minutes. An unchanged direct reading
 which contradicts a later local setting is skipped until it changes or reflects
 a subsequent setting. If no reader can verify a number, the menu retains the
 labelled last-set estimate or last verified reading for this connection, or shows
 unknown if neither is usable. An expired reading is labelled **Last reported**
 and is never used to calculate a new absolute volume. Direct reads can also supply a
-displayed value in LAN mode; setting an absolute slider target still requires
-SmartThings.
+displayed value in LAN mode; setting an absolute slider target requires
+IP Remote or SmartThings.
 
 For a real-device check, run the installed Python and controller with
 `--probe-volume` while the picture is awake. It reports **each** configured
@@ -575,6 +593,7 @@ Run the macOS unit suite on macOS:
 
 ```sh
 python3 -B -m unittest discover -s QN990F_macOS_Controller/tests -v
+python3 -B -m unittest discover -s IPRemote/tests -v
 ```
 
 The suite also stress-tests both platforms' real log handlers through multiple

@@ -214,6 +214,10 @@ cp "$SCRIPT_DIR/QN990FController.py" "$CONTROLLER"
 cp "$SCRIPT_DIR/volume_readback.py" "$APP_DIR/volume_readback.py"
 cp "$SCRIPT_DIR/teams_audio.py" "$APP_DIR/teams_audio.py"
 cp "$SCRIPT_DIR/hubdeck_media.py" "$APP_DIR/hubdeck_media.py"
+if [[ -f "$SCRIPT_DIR/../IPRemote/samsung_ip_remote.py" ]]; then
+  cp "$SCRIPT_DIR/../IPRemote/"{samsung_ip_remote.py,ip_remote_cli.py,IP-Remote.command} "$APP_DIR/"
+  chmod 755 "$APP_DIR/IP-Remote.command"
+fi
 if [[ -f "$SCRIPT_DIR/../HubDeck/native_turns.py" ]]; then
   cp "$SCRIPT_DIR/../HubDeck/native_turns.py" "$APP_DIR/hubdeck_native.py"
 fi

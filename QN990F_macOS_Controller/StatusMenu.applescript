@@ -63,6 +63,9 @@ on buildStatusMenu()
     my addFullMenuItem(my actionItem("Repair Input Monitoring…", "repairInputMonitoring:"))
     my addFullMenuItem(my actionItem("Bind Current TV Audio Output…", "bindAudioOutput:"))
     my addFullMenuItem(my actionItem("Rebind HDMI TV…", "rebindHDMITV:"))
+    if (current application's NSFileManager's defaultManager()'s fileExistsAtPath:(appDir & "IP-Remote.command")) as boolean then
+        my addFullMenuItem(my actionItem("Samsung IP Remote…", "openIPRemote:"))
+    end if
     my addFullMenuItem(my actionItem("Reauthorize SmartThings…", "reauthorizeSmartThings:"))
     my addFullMenuItem(my actionItem("Restart Controller", "restartController:"))
     my addFullMenuItem(my actionItem("Open Controller Log", "openLog:"))
@@ -278,6 +281,10 @@ end bindAudioOutput_
 on rebindHDMITV_(sender)
     do shell script "/usr/bin/open " & quoted form of (appDir & "Rebind-HDMI.command")
 end rebindHDMITV_
+
+on openIPRemote_(sender)
+    do shell script "/usr/bin/open " & quoted form of (appDir & "IP-Remote.command")
+end openIPRemote_
 
 on reauthorizeSmartThings_(sender)
     do shell script "/usr/bin/open " & quoted form of (appDir & "Reauthorize.command")

@@ -12,6 +12,7 @@ class StatusMenuTests(unittest.TestCase):
         tests = Path(__file__).parent
         with tempfile.TemporaryDirectory(prefix="tv-status-menu-test-") as directory:
             compiled = Path(directory) / "StatusMenu.scpt"
+            (Path(directory) / "IP-Remote.command").touch()
             result = subprocess.run(
                 ["/usr/bin/osacompile", "-o", str(compiled), str(tests.parent / "StatusMenu.applescript")],
                 capture_output=True, text=True, timeout=30,

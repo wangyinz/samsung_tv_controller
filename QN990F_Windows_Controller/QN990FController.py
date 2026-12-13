@@ -2856,8 +2856,12 @@ class VolumeCoordinator:
                     return (not self._stop.is_set() and self._menu_hdmi_connected and epoch == self._connection_epoch
                             and not (steps is not None and self._buffer_deadline and self._relative_delta is None))
 
+            verified_level = None
             try:
-                if steps is None:
+                if getattr(self.tv, "ip_mixer", False) is True:
+                    success, verified_level = self.tv.commit(
+                        target, start, steps, current, floor=int(self.config["tv_volume_floor"]))
+                elif steps is None:
                     success = current() and self.tv.set_volume(target)
                 elif callable(getattr(self.tv, "send_volume_steps", None)):
                     success = self.tv.send_volume_steps(steps, current)
@@ -2885,7 +2889,15 @@ class VolumeCoordinator:
                     self._estimate_valid_until = 0.0
                 # A receipt does not report a numeric level. Coalesce readbacks
                 # for successive writes on the separate reader, never replay a write.
-                if self._reader is not None:
+                if verified_level is not None and not self._buffer_deadline:
+                    self._tv_volume = verified_level
+                    self._read_source = "IP Remote"
+                    self._estimate_valid_until = self._feedback_due = 0.0
+                    self._feedback_state = ""
+                    self._volume_is_local = False
+                    self._last_accepted_volume = None
+                    logger.info("IP Remote confirmed TV volume: %d", verified_level)
+                elif self._reader is not None:
                     self._feedback_due = time.monotonic() + self.FEEDBACK_SETTLE
                     self._feedback_state = "waiting"
             self._publish_menu_status()
@@ -3008,7 +3020,7 @@ class VolumeCoordinator:
             value, reported_at = report
             # A local read may start on the same clock tick as a write receipt;
             # the generation check above handles concurrency. Cloud events must be newer.
-            fresh = reported_at >= fence if source in {"HDMI DDC", "LAN UPnP"} else reported_at > fence
+            fresh = reported_at >= fence if source in {"HDMI DDC", "LAN UPnP", "IP Remote"} else reported_at > fence
             if fresh and reported_at <= now and now - reported_at <= self.MAX_REPORT_AGE:
                 self._tv_volume = value
                 self._volume_as_of = reported_at
@@ -3095,6 +3107,18 @@ class Controller:
         self._display_required_cache = False
         self._display_required_checked_at = 0.0
         reader = None
+        self.ip_remote = None
+        volume_client = self.tv
+        if volume_menu and (APP_DIR / "ip-remote.json").is_file():
+            try:
+                from samsung_ip_remote import configured, VolumeAdapter
+                def remote_allowed():
+                    return not self._stop.is_set() and not self.is_picture_off() and hdmi_target_connected(config)
+                self.ip_remote = configured(APP_DIR, config, remote_allowed, logger)
+                if self.ip_remote:
+                    volume_client = VolumeAdapter(self.tv, self.ip_remote, logger)
+            except (ImportError, ValueError, OSError) as exc:
+                logger.warning("IP Remote unavailable (%s); using existing client", type(exc).__name__)
         if volume_menu:
             from volume_readback import VolumeReadback, helper_number
             child = [sys.executable, "-B", str(Path(__file__).resolve())]
@@ -3107,9 +3131,10 @@ class Controller:
                 (lambda: helper_number(child + ["--read-upnp-volume"], 6)) if lan and config.get("volume_upnp_udn") else None,
                 getattr(self.tv, "read_cloud_volume", None), getattr(self.tv, "request_volume_refresh", None),
                 allowed, self._stop, logger,
+                ip_remote=self.ip_remote,
             )
         self.volume = (
-            VolumeCoordinator(config, self.tv, APP_DIR if volume_menu else None, reader=reader)
+            VolumeCoordinator(config, volume_client, APP_DIR if volume_menu else None, reader=reader)
             if config["enable_volume_control"] or volume_menu else None
         )
 
@@ -3916,8 +3941,12 @@ def main() -> int:
             if args.probe_volume:
                 client = make_tv_client(config)
                 try:
+                    remote = None
+                    if (APP_DIR / "ip-remote.json").is_file():
+                        from samsung_ip_remote import configured
+                        remote = configured(APP_DIR, config, allowed, logger)
                     result = probe_paths([sys.executable, "-B", str(Path(__file__).resolve())],
-                                         client, allowed, logger)
+                                         client, allowed, logger, remote)
                     print(json.dumps(result))
                     return 0 if any(row.get("value") is not None for row in result.values()) else 7
                 finally:

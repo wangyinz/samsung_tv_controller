@@ -15,11 +15,13 @@ from xml.etree import ElementTree as ET
 from test_volume_menu import ROOT, load_worker
 
 sys.path.insert(0, str(ROOT / "HubDeck"))
+sys.path.insert(0, str(ROOT / "IPRemote"))
 sys.path.insert(0, str(ROOT / "QN990F_macOS_Controller"))
 import install_plugin
 import native_turns
 import volume_readback as vr
 from SamsungTV import bridge, desktop, picture, plugin, protocol
+import samsung_ip_remote as ip
 
 
 def tick(action="picture", control="contrast", steps=1, ctx="knobs.1"):
@@ -34,6 +36,7 @@ class PluginTests(unittest.TestCase):
         self.root = Path(d.name)
         self.cfg = {"control_method": "smartthings", "smartthings_device_id": "test-tv"}
         self.ctrl = mock.Mock()
+        self.ctrl.ip_remote = None
         self.tv = self.ctrl.tv
         self.tv._lock = threading.Lock()
         self.tv.REMOTE_RESOURCE = "/sec/tv/remotecontrol"
@@ -43,6 +46,77 @@ class PluginTests(unittest.TestCase):
         self.adapter = bridge.Bridge(self.ctrl, self.cfg, self.api, self.root, lambda: self.connected,
                                      lambda: self.off, threading.Lock())
         self.adapter.enabled.touch()
+
+    def test_bound_panel_knobs_use_real_rpc_names_and_no_software_or_ddc_substitution(self):
+        panel = {"backlight": 28, "brightness": -3, "contrast": 19, "sharpness": 2}
+        wire = mock.Mock()
+        def rpc(method, params, *, allowed):
+            self.assertTrue(allowed())
+            name = method.removesuffix("Control")
+            if params:
+                panel.update(params)
+            return {name: panel[name]}
+        wire.call.side_effect = rpc
+        self.adapter.ip = ip.Remote(self.root / "panel.json", "test", self.adapter.connected, transport=wire)
+        with mock.patch.object(bridge, "hardware", side_effect=AssertionError), \
+             mock.patch.object(ip.time, "sleep"):
+            for n, control in enumerate(("brightness", "contrast", "shadowDetail")):
+                self.adapter.execute(tick("picture", control, 2, f"knobs.{n}"))
+            self.assertEqual(panel, {"backlight": 30, "brightness": -1, "contrast": 21, "sharpness": 2})
+            wire.call.reset_mock()
+            self.assertIn("30",self.adapter.execute(tick("picture","brightness",0))["caption"])
+            self.assertEqual(wire.call.call_count,1)
+            self.assertIsNone(wire.call.call_args.args[1])
+            wire.call.side_effect = ip.Rejected(-32002)
+            with self.assertRaises(picture.Unsupported):
+                self.adapter.execute(tick("picture","brightness",2))
+        self.tv._run.assert_not_called()
+
+    def test_ip_mode_does_not_apply_a_stale_preview(self):
+        wire = mock.Mock()
+        wire.call.side_effect = [{"colorTone": "Standard"}, {"colorTone": "Warm2"}]
+        self.adapter.ip = ip.Remote(self.root / "panel.json", "test", self.adapter.connected, transport=wire)
+        preview = self.adapter.execute(tick("ipMode", "colorTone", 1))
+        self.assertIn("Warm1",preview["caption"])
+        with self.assertRaises(ip.InvalidValue):
+            self.adapter.execute(tick("ipMode", "colorTone", 0))
+        self.assertTrue(all(call.args[1] is None for call in wire.call.call_args_list))
+        self.tv._run.assert_not_called()
+
+    def test_ip_remote_uncertain_write_never_replayed_over_cloud(self):
+        self.adapter.ip = mock.Mock()
+        self.adapter.ip.key.side_effect = ip.Unconfirmed("Outcome unknown")
+        with self.assertRaises(ip.Unconfirmed):
+            self.adapter.execute(tick("rocker","horizontal",-1))
+        self.tv._run.assert_not_called()
+
+    def test_both_workers_rebase_a_key_burst_on_the_panel_not_a_stale_cloud_value(self):
+        for platform, live, expected in (("macOS", 9, 7), ("Windows", 11, 10), ("Windows", 8, 8)):
+            with self.subTest(platform=platform,live=live):
+                wire = mock.Mock()
+                panel = [live]
+                def rpc(method, params, *, allowed):
+                    self.assertTrue(allowed())
+                    self.assertEqual(method, "directVolumeControl")
+                    if params:
+                        panel[0] = params["volume"]
+                    return {"volume": panel[0]}
+                wire.call.side_effect = rpc
+                remote = ip.Remote(self.root/"panel.json","test",lambda: True,transport=wire)
+                mixer = ip.VolumeAdapter(self.tv,remote,self.api.logger)
+                worker = load_worker(platform)
+                with mock.patch.object(threading.Thread, "start"), mock.patch.object(ip.time, "sleep"):
+                    v = worker({"tv_volume_refresh_seconds":30,"tv_volume_floor":10},mixer)
+                    v._tv_volume, v._volume_as_of = 17, time.time()
+                    for _ in range(2):
+                        self.assertTrue(v.handle_key("down"))
+                    v._buffer_deadline = time.monotonic() - 1
+                    v._flush_volume_buffer(0)
+                    self.assertEqual((panel[0], v._tv_volume, v._read_source), (expected, expected, "IP Remote"))
+                    self.assertEqual(sum(bool(c.args[1]) for c in wire.call.call_args_list), int(expected != live))
+                    self.assertFalse(v._volume_is_local)
+                    v._stop.set()
+        self.tv.set_volume.assert_not_called()
 
     def test_both_packages_use_controller_runtime_and_leave_profiles_untouched(self):
         for windows in (False, True):

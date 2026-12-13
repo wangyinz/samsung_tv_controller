@@ -181,7 +181,8 @@ def mac_ddc(config, bindings, app_dir):
 
 class VolumeReadback:
     """One background caller. Lower-priority paths are tried only if needed."""
-    def __init__(self, ddc, upnp, cloud, refresh, allowed, stop, logger):
+    def __init__(self, ddc, upnp, cloud, refresh, allowed, stop, logger, *, ip_remote=None):
+        self.ip_remote = ip_remote
         self.direct = (("HDMI DDC", ddc), ("LAN UPnP", upnp))
         self.cloud, self.refresh, self.allowed = cloud, refresh, allowed
         self.stop, self.logger = stop, logger
@@ -200,6 +201,17 @@ class VolumeReadback:
             now = time.time()
             return report and fence < report[1] <= now and now - report[1] <= 120
 
+        # A paired IP Remote returns the live mixer level. Do not ask the
+        # cloud to refresh first or seed a gesture from a stale cloud cache.
+        if self.ip_remote and allowed() and time.monotonic() >= self.retry_at.get("IP Remote", 0):
+            started = time.time()
+            try:
+                level = self.ip_remote.get("volume", guard=allowed, timeout=1)
+                if type(level) is int and 0 <= level <= 100 and started >= fence and allowed():
+                    return level, started, "IP Remote"
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.retry_at["IP Remote"] = time.monotonic() + 30
+                self.logger.info("IP Remote read unavailable (%s); retry in 30s", type(exc).__name__)
         # On connection, ask the bound TV to report. During periodic sync,
         # prefer a fresh direct sample if one is available.
         if sync_remote and not prefer_direct and self.cloud and allowed():
@@ -307,9 +319,15 @@ def menu_read_requested(directory, session, previous):
         return False, previous
 
 
-def probe_paths(child, client, allowed, logger):
+def probe_paths(child, client, allowed, logger, ip_remote=None):
     """Manual independent checks: even a working DDC path doesn't hide other results."""
     results = {}
+    if ip_remote is not None and allowed():
+        try:
+            value = ip_remote.get("volume", guard=allowed)
+            results["ip_remote"] = {"value": value} if allowed() else {"status": "inactive"}
+        except (OSError, ValueError, RuntimeError) as exc:
+            results["ip_remote"] = {"status": type(exc).__name__}
     for name, flag in (("ddc", "--read-ddc-volume"), ("upnp", "--read-upnp-volume")):
         if not allowed():
             results[name] = {"status": "inactive"}

@@ -664,6 +664,12 @@ $InstalledFileNames = @(
     "README.txt"
 )
 $NativeHubDeckSource = Join-Path (Split-Path -Parent $PSScriptRoot) "HubDeck\native_turns.py"
+$IPRemoteSource = Join-Path (Split-Path -Parent $PSScriptRoot) "IPRemote"
+$IPRemoteFiles = @()
+if (Test-Path -LiteralPath (Join-Path $IPRemoteSource "samsung_ip_remote.py") -PathType Leaf) {
+    $IPRemoteFiles = @("samsung_ip_remote.py", "ip_remote_cli.py", "IP-Remote.cmd")
+    $InstalledFileNames += $IPRemoteFiles
+}
 if (Test-Path -LiteralPath $NativeHubDeckSource -PathType Leaf) {
     $InstalledFileNames += "hubdeck_native.py"
 }
@@ -850,6 +856,9 @@ try {
         Write-Step "Copying controller files"
         Copy-Item $SourceControllerPath $ControllerPath -Force
         Copy-Item (Join-Path $PSScriptRoot "volume_readback.py") (Join-Path $AppDir "volume_readback.py") -Force
+        foreach ($FileName in $IPRemoteFiles) {
+            Copy-Item -LiteralPath (Join-Path $IPRemoteSource $FileName) -Destination (Join-Path $AppDir $FileName) -Force
+        }
         if (Test-Path -LiteralPath $NativeHubDeckSource -PathType Leaf) {
             Copy-Item -LiteralPath $NativeHubDeckSource -Destination (Join-Path $AppDir "hubdeck_native.py") -Force
         }

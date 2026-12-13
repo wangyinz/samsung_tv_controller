@@ -163,6 +163,11 @@ Automatic idle behavior:
     The next qualifying keyboard/mouse input wakes it.
 
 Volume keys:
+    Optional Samsung IP Remote: install from the full distribution, then
+    right-click the tray icon > Samsung IP Remote... and choose Pair. Approve
+    the prompt on the intended TV. Inspect checks the current mode without
+    changing settings. Restart Controller after pairing and update the HubDeck
+    plugin if installed. See IPRemote\README.md for manual operation.
     For assignable MasterHUB picture, mode and remote controls, see the
     repository's HubDeck\SamsungTV\README.md and HubDeck\Install-TV-Plugin.cmd.
     For a Cooler Master MasterHUB running HubDeck, run the repository's
@@ -172,15 +177,16 @@ Volume keys:
     Integrated volume control is optional during installation. Rerun
     INSTALL-ME.cmd to enable or disable it; press Enter to keep the current choice.
     Volume Up -> Windows volume until maximum, then TV volume.
-    Volume Down in SmartThings mode -> TV volume down to 10, then Windows.
+    Volume Down with SmartThings or IP Remote -> TV volume down to 10, then Windows.
     TV-directed steps within 350 ms combine into one target if the level is
     known, or net relative commands (up to ten per SmartThings request) otherwise.
     Opposite TV steps cancel. Holding a key caps the batch window at one second.
     With an unknown level and positive TV floor,
     Volume Down stays native unless it cancels an unsent TV increase; the
     controller requests a baseline for subsequent keys.
-    When the bound TV is detected at startup or reconnects, the controller
-    requests SmartThings refresh and reads the reported volume automatically.
+    A paired IP Remote is read first, including at startup and reconnect.
+    Without a valid IP reading, SmartThings mode requests a refresh at
+    connection and reads the reported volume automatically.
     While connected and awake, periodic checks run every tv_volume_refresh_seconds
     (default and minimum 30 seconds). They try HDMI DDC and pinned LAN UPnP first,
     then request a SmartThings refresh if neither gives a fresh reading. Menu-only
@@ -206,7 +212,7 @@ Volume keys:
     hook is used instead; game routing may then be limited by Windows security.
 
 The LAN remote sends relative volume keys. DDC and UPnP can report a level in
-either mode; the TV-first Volume Down rule remains limited to SmartThings mode.
+either mode; IP Remote or SmartThings enables the TV-first Volume Down rule.
 
 Notification-area icon:
     Left-click the Samsung TV Picture Controller icon for a compact TV-volume
@@ -230,8 +236,8 @@ Notification-area icon:
 
     The TV volume slider sets the configured TV to a value from 0 to 100. Drag to
     choose a value, then release to apply it; arrow keys allow precise adjustments.
-    The flyout shows pending changes and failures. SmartThings and audioVolume support
-    on the TV are required; LAN mode shows the slider as unavailable.
+    The flyout shows pending changes and failures. Pair IP Remote or use
+    SmartThings with audioVolume to enable exact volume adjustments.
     The slider controls the TV directly, even when keyboard integration is disabled.
     The keyboard's TV-volume floor does not limit manual slider targets.
 

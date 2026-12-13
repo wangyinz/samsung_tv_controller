@@ -10,7 +10,7 @@ import uuid
 
 from .desktop import Desktop
 from .picture import hardware, Unsupported, UnknownWrite
-from .protocol import BUTTONS, MODES, ROCKER, fresh, read, validate, write
+from .protocol import BUTTONS, HARDWARE, IP_MODES, MODES, ROCKER, fresh, read, validate, write
 
 KEYS = {"muteToggle": "KEY_MUTE", "menu": "KEY_MENU", "tools": "KEY_TOOLS",
         "home": "KEY_HOME", "enter": "KEY_ENTER", "exit": "KEY_EXIT", "back": "KEY_RETURN",
@@ -37,6 +37,7 @@ class Bridge:
         self.ctrl, self.cfg, self.tv, self.api = ctrl, cfg, ctrl.tv, api
         self.root, self.connected, self.off, self.lock = Path(root), connected, off, operation_lock
         self.cloud = cfg["control_method"] == "smartthings"
+        self.ip = getattr(ctrl, "ip_remote", None)
         self.session = uuid.uuid4().hex
         self.desktop = Desktop(cfg, api)
         self.choices = {}
@@ -78,6 +79,23 @@ class Bridge:
                 tv._plugin_guard = None
 
     def _remote(self, action, count, allowed):
+        if self.ip:
+            from samsung_ip_remote import REMOTE_KEYS, Rejected, Unavailable
+            try:
+                if action in ("mute", "unmute", "muteToggle"):
+                    old = self.ip.get("mute", guard=allowed)
+                    mute = action == "mute" or (action == "muteToggle" and old == "muteOff")
+                    if old not in ("muteOn", "muteOff"):
+                        raise Unsupported("Mute state unavailable")
+                    return self.ip.change("mute", value="muteOn" if mute else "muteOff",
+                                          expected=old, guard=allowed)
+                if action in REMOTE_KEYS or action in ("channelDown", "channelUp"):
+                    return self.ip.key(action, count, guard=allowed)
+            except (Unavailable, Rejected):
+                # No write was accepted. Partial bursts and uncertain writes
+                # raise Unconfirmed instead, and must not enter the fallback.
+                if not allowed():
+                    raise
         if not self.cloud:
             key = KEYS.get(action) or MEDIA.get(action)
             if not key:
@@ -99,9 +117,49 @@ class Bridge:
             return self._command("mediaPlayback", action, [], count, allowed)
         raise Unsupported("Not available")
 
+    def _ip_mode(self, context, control, ticks, allowed):
+        if not self.ip:
+            raise Unsupported("Pair IP Remote first")
+        from samsung_ip_remote import SETTINGS
+        options = SETTINGS[control].choices
+        key = ("ip", context, control)
+        prior, old, at = self.choices.get(key, (None, None, 0))
+        valid = prior in options and fresh(at, 8)
+        if ticks:
+            if not valid:
+                old = self.ip.get(control, guard=allowed)
+            start = prior if valid else old
+            index = options.index(start) if start in options else (-1 if ticks > 0 else 0)
+            selected = options[(index + ticks) % len(options)]
+            self.choices[key] = selected, old, time.time()
+            return feedback(f"Press: {selected}")
+        self.choices.pop(key, None)
+        if valid:
+            result = self.ip.change(control, value=prior, expected=old, guard=allowed)
+        else:
+            result = self.ip.get(control, guard=allowed)
+        return feedback(f"{IP_MODES[control]}: {result}")
+
+    def _picture(self, control, delta, allowed):
+        if self.ip:
+            from samsung_ip_remote import SETTINGS, Unavailable, Rejected
+            if control in SETTINGS:
+                spec = SETTINGS[control]
+                try:
+                    level = (self.ip.change(control, delta=delta, guard=allowed) if delta
+                             else self.ip.get(control, guard=allowed))
+                    return {"caption": f"{HARDWARE[control]} {level} · IP",
+                            "value": (level - spec.low) / (spec.high - spec.low)}
+                except (Unavailable, Rejected) as exc:
+                    # An IP mode lock or changed pairing must remain visible.
+                    raise Unsupported(str(exc)) from exc
+        if control in ("color", "tint", "shadowDetail", "gammaBT1886"):
+            raise Unsupported("Pair IP Remote first")
+        return hardware(self.cfg, self.api, self.root, control, delta, allowed)
+
     def _mode(self, context, control, ticks, allowed):
         if not self.cloud:
-            raise Unsupported("Modes need SmartThings")
+            return self._ip_mode(context, control, ticks, allowed)
         cap, choices, current, command = CYCLES[control]
         status = self._status()
         disabled = status.get("custom.disabledCapabilities", {}).get("disabledCapabilities", {}).get("value") or []
@@ -143,7 +201,8 @@ class Bridge:
             self.choices.clear()
             return feedback("TV HDMI disconnected")
         if action == "button" and control == "status":
-            return feedback("Picture Off active" if self.off() else "TV linked • " + self.cfg["control_method"])
+            return feedback("Picture Off active" if self.off() else "TV linked • " +
+                            ("IP Remote + " if self.ip else "") + self.cfg["control_method"])
         if action == "button" and control in ("blank", "wake"):
             if (control == "blank") == self.off():
                 return feedback("Already requested")
@@ -164,11 +223,13 @@ class Bridge:
                 return feedback("TV unavailable")
             delta = min(32, max(-32, ticks * step))
             if action == "picture":
-                return hardware(self.cfg, self.api, self.root, control, delta, allowed)
+                return self._picture(control, delta, allowed)
             if action == "desktop" or control == "reset":
                 return self.desktop.apply(control, delta, allowed)
             if action == "mode":
                 return self._mode(context, control, ticks, allowed)
+            if action == "ipMode":
+                return self._ip_mode(context, control, ticks, allowed)
             if action == "rocker":
                 if not ticks:
                     key = {"volume": "muteToggle", "channel": "list", "tracks": "pause",

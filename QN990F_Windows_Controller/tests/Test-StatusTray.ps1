@@ -97,7 +97,7 @@ try {
     $Flyout = $null
     $ControlNames = @(
         "ControllerItem", "VolumeItem", "TVVolumeLabel", "VolumeSlider", "VolumeNotice",
-        "ConfigureItem", "RebindHdmiItem", "ReauthorizeItem", "RestartItem", "LogItem", "ExitItem", "StatusPanel", "ActionsPanel", "FlyoutScroll"
+        "ConfigureItem", "RebindHdmiItem", "IPRemoteItem", "ReauthorizeItem", "RestartItem", "LogItem", "ExitItem", "StatusPanel", "ActionsPanel", "FlyoutScroll"
     )
     if ($WithWpf) {
         if ([Threading.Thread]::CurrentThread.ApartmentState -ne "STA") { throw "Run with -Sta." }

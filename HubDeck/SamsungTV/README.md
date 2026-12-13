@@ -32,7 +32,16 @@ can stay exactly as they are. Setup never writes a HubDeck profile.
 | 2 | TV picture | Contrast | Read the hardware value without changing it |
 | 3 | TV mode & source | Picture mode | Apply the previewed mode, or show the reported mode |
 
-**Press each picture knob before turning it.** If HubDeck says
+**Press each picture knob before turning it.** With [IP Remote](../../IPRemote/README.md)
+paired, the original **TV picture → Brightness** now reads and adjusts panel
+backlight. Choose **Shadow detail** for the old protocol's brightness parameter.
+Contrast, sharpness, saturation, tint and BT.1886 gamma also use local IP
+control. A mode restriction or unconfirmed IP write is reported; it never
+causes a second picture adjustment through DDC, UPnP or a computer color curve.
+After an update, run the plugin installer again and restart the controller
+and HubDeck to load both halves. Existing assignments are retained.
+
+Without IP Remote, if HubDeck says
 `no TV control`, that setting did not return a valid hardware range and value.
 Try **Computer picture** for that knob, or use **TV remote dial → Left / right**
 with the corresponding TV menu slider selected. The latter acts on whatever is
@@ -57,6 +66,13 @@ currently highlighted; it does not navigate settings automatically.
   seconds** to apply. The controller checks the list again before it sends
   anything. Available modes can depend on the input, game mode and HDR. A
   cloud receipt confirms the command was submitted, not the panel's response.
+- **IP Remote modes** works locally with an approved IP pairing. Turn to
+  preview, press within eight seconds to commit. A press without a preview
+  reads the current mode. If another remote changes the mode before the press,
+  the old choice is discarded. Color tone, motion, contrast enhancement,
+  energy settings, peak brightness, HDR tone mapping, speaker, source and
+  picture/sound mode use candidate lists, not guaranteed device options.
+  Non-cloud installations also route **TV mode & source** here.
 - **TV remote dial** offers TV volume (press: mute), channel (channel list),
   left/right or up/down (OK), previous/next track (pause), and rewind/fast
   forward (play). These are explicit TV commands, not Mac/Windows mixer
@@ -78,14 +94,15 @@ currently highlighted; it does not navigate settings automatically.
 | Color temperature, per-channel black level | — | Corresponding Get and Set pair |
 
 The catalog lists candidate features, not a promise that a given TV implements
-them. On Apple Silicon install the optional
+them. The table covers non-IP alternatives. On Apple Silicon install the optional
 [m1ddc helper](../../QN990F_macOS_Controller/Install-DDC.command) for DDC.
 Windows uses the bound monitor handle. The UPnP fallback is available only when
 the TV renderer has already been [explicitly bound](../../README.md#reading-the-actual-tv-volume)
 and its advertised service includes the control, range and both actions.
 Only the stored TV host and renderer identity are accepted. No VPN routing
-changes or unverified menu macros are used. In LAN mode the Samsung remote
-handles keys; mode selection and explicit mute/unmute require SmartThings.
+changes or unverified menu macros are used. The IP channel handles supported
+navigation, channel and playback keys, mute and mixer commands. The original
+WebSocket or SmartThings path handles other keys and Picture Off / Restore.
 
 ## Operation and troubleshooting
 

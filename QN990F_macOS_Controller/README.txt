@@ -54,6 +54,14 @@ Off / restore test before it enables background startup.
 
 Connection Modes
 ----------------
+Optional Samsung IP Remote: extract the full distribution including IPRemote.
+Right-click TV > Samsung IP Remote... and choose Pair. Approve the prompt on
+the intended TV. Inspect reads hardware controls without changing them.
+Restart Controller after pairing, then update the HubDeck plugin if installed.
+The local IP channel takes priority for actual TV volume and supported picture
+controls. It does not replace the Picture Off hotkey's transport. For a manual
+console without background control, see IPRemote/README.md.
+
 The installer asks you to choose one of these modes:
 
 1. Direct LAN WebSocket
@@ -250,8 +258,9 @@ Volume keys:
     is known, or net relative commands in batches of up to ten per SmartThings
     request if unknown. Opposite steps cancel. A held key flushes at least once
     per one-second batch window when the command worker is available.
-    When the bound TV is detected at startup or reconnects, the controller
-    requests SmartThings refresh and reads the reported volume automatically.
+    A paired IP Remote is read first, including at startup and reconnect.
+    Without a valid IP reading, SmartThings mode requests a refresh at
+    connection and reads the reported volume automatically.
     While connected and awake, periodic checks run every tv_volume_refresh_seconds
     (default and minimum 30 seconds). They try DDC/UPnP first, then request a
     SmartThings refresh if neither gives a fresh reading. An old cloud value
@@ -274,7 +283,7 @@ Volume keys:
     may remain running for brightness and its other display features.
 
 The LAN remote sends relative volume keys. DDC and UPnP can report a level in
-either mode; only SmartThings can send an absolute volume target.
+either mode; IP Remote and SmartThings can send an absolute volume target.
 
 Wake rules:
 - Pressing modifier keys such as Control, Command, Option, or Shift alone does not wake.
@@ -357,8 +366,8 @@ The TV menu-bar item provides the common recovery actions:
 
 The TV volume slider sets the configured TV to an exact value from 0 to 100.
 Drag to choose a value, then release to apply it. Pending changes and failures
-are shown below the slider. SmartThings and the TV's audioVolume capability are
-required; LAN mode shows the slider as unavailable.
+are shown below the slider. Pair IP Remote or use SmartThings with audioVolume
+to enable exact volume adjustments.
 Both menu views share the same slider and pending request. Switching views does
 not reset the selected value or send an extra command. Press Esc or click outside
 to dismiss the menu. These menu interactions require no Input Monitoring access.

@@ -174,6 +174,7 @@ $PythonWPath = Join-Path $AppDir "venv\Scripts\pythonw.exe"
 $TrayPidPath = Join-Path $AppDir "status-tray.pid"
 $ConfigurePath = Join-Path $AppDir "Configure-QN990FController.ps1"
 $RebindHdmiPath = Join-Path $AppDir "Rebind-HDMI.ps1"
+$IPRemotePath = Join-Path $AppDir "IP-Remote.cmd"
 $ReauthorizePath = Join-Path $AppDir "Reauthorize-SmartThings.ps1"
 $LogPath = Join-Path $AppDir "controller.log"
 $VolumeStatusPath = Join-Path $AppDir "volume-status.json"
@@ -214,6 +215,10 @@ try {
     $VolumeNotice = $Flyout.FindName("VolumeNotice")
     $ConfigureItem = $Flyout.FindName("ConfigureItem")
     $RebindHdmiItem = $Flyout.FindName("RebindHdmiItem")
+    $IPRemoteItem = $Flyout.FindName("IPRemoteItem")
+    if (-not (Test-Path -LiteralPath $IPRemotePath -PathType Leaf)) {
+        $IPRemoteItem.Visibility = "Collapsed"
+    }
     $ReauthorizeItem = $Flyout.FindName("ReauthorizeItem")
     $RestartItem = $Flyout.FindName("RestartItem")
     $LogItem = $Flyout.FindName("LogItem")
@@ -627,6 +632,11 @@ try {
     $RebindHdmiItem.Add_Click({
         Hide-Flyout $true
         try { Start-ControllerHelper $RebindHdmiPath }
+        catch { Show-TrayError $_.Exception.Message }
+    })
+    $IPRemoteItem.Add_Click({
+        Hide-Flyout $true
+        try { Start-Process -FilePath $IPRemotePath -WorkingDirectory $AppDir }
         catch { Show-TrayError $_.Exception.Message }
     })
     $ReauthorizeItem.Add_Click({

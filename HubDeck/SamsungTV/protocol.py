@@ -8,12 +8,20 @@ import time
 
 PLUGIN_ID = "org.samsungtvcontroller.hubdeck"
 HARDWARE = {"brightness": "Brightness", "contrast": "Contrast", "sharpness": "Sharpness",
+            "color": "Color (saturation)", "tint": "Tint (G/R)", "shadowDetail": "Shadow detail",
+            "gammaBT1886": "Gamma BT.1886",
             "red": "Red gain", "green": "Green gain", "blue": "Blue gain",
             "colorTemperature": "Color temperature", "blackRed": "Red black level",
             "blackGreen": "Green black level", "blackBlue": "Blue black level"}
 DESKTOP = {"brightness": "Brightness", "contrast": "Contrast", "warmth": "Warmth",
            "gamma": "Midtones", "red": "Red", "green": "Green", "blue": "Blue"}
 MODES = {"picture": "Picture mode", "sound": "Sound mode", "source": "Input source"}
+IP_MODES = {"colorTone": "Color tone", "peakBrightness": "Peak brightness",
+            "contrastEnhancer": "Contrast enhancer", "hdrToneMapping": "HDR tone mapping",
+            "motion": "Auto Motion Plus", "applyPictureSettings": "Apply picture settings",
+            "autoHDRRemastering": "Auto HDR remastering", "brightnessOptimization": "Brightness optimization",
+            "motionLighting": "Motion lighting", "autoPowerSaving": "Auto power saving",
+            "energySavingSolution": "Energy saving solution", "speaker": "Speaker output", **MODES}
 ROCKER = {"volume": "TV volume", "channel": "Channel", "horizontal": "Left / right",
           "vertical": "Up / down", "tracks": "Previous / next track", "seek": "Rewind / fast forward"}
 BUTTONS = {"status": "Controller status", "mute": "Mute", "unmute": "Unmute", "muteToggle": "Toggle mute",
@@ -23,8 +31,9 @@ BUTTONS = {"status": "Controller status", "mute": "Mute", "unmute": "Unmute", "m
            "enter": "OK", "exit": "Exit", "guide": "Guide", "info": "Info", "list": "Channel list",
            "source": "Source menu", "up": "Up", "down": "Down", "left": "Left", "right": "Right",
            "blank": "Picture Off", "wake": "Restore picture", "reset": "Reset computer picture"}
-CATALOG = {"picture": HARDWARE, "desktop": DESKTOP, "mode": MODES, "rocker": ROCKER, "button": BUTTONS}
-STEP_LIMIT = {"picture": 5, "desktop": 5, "mode": 1, "rocker": 1, "button": 1}
+CATALOG = {"picture": HARDWARE, "desktop": DESKTOP, "mode": MODES, "ipMode": IP_MODES,
+           "rocker": ROCKER, "button": BUTTONS}
+STEP_LIMIT = {"picture": 5, "desktop": 5, "mode": 1, "ipMode": 1, "rocker": 1, "button": 1}
 
 
 def manifest(windows):
@@ -38,9 +47,10 @@ def manifest(windows):
                            "min": 1, "max": STEP_LIMIT[key], "default": 1})
         actions.append(dict(id=key, name=title, description=description, icon=icon,
                             inputs=["press"] if key == "button" else ["turn", "press"], params=params))
-    add("picture", "TV picture", "Adjust the TV itself via HDMI DDC or bound UPnP. Press to read. Requires TV support.", "sun")
+    add("picture", "TV picture", "Adjust the TV itself. IP Remote uses panel backlight for brightness. Press to read.", "sun")
     add("desktop", "Computer picture", "Adjust this computer's HDMI output only. Press to read. Use Reset computer picture to undo.", "monitor")
     add("mode", "TV mode & source", "Turn to preview the TV's choices. Press to apply the shown choice.", "settings")
+    add("ipMode", "IP Remote modes", "Turn to preview candidate values. Press to apply and verify. Model and signal dependent.", "settings")
     add("rocker", "TV remote dial", "Turn for relative steps. Use Left / right on a TV settings slider; press for OK.", "volume-2")
     add("button", "TV button", "Send one command through Samsung TV Controller.", "tv")
     return dict(id=PLUGIN_ID, name="Samsung TV Controller", version="1.0.0",

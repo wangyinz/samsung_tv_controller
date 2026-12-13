@@ -50,7 +50,9 @@ on run argv
     set theMenu to implementation's statusMenu
     set theSlider to implementation's volumeSlider
     set allCount to theMenu's numberOfItems() as integer
-    my assertThat(allCount is 13, "All recovery actions and the slider should be retained")
+    my assertThat(allCount is 14, "All recovery actions, IP Remote and the slider should be retained")
+    set remoteItem to theMenu's itemWithTitle:"Samsung IP Remote…"
+    my assertThat((remoteItem's action() as text) is "openIPRemote:", "IP Remote must have its own action")
     set rebindItem to theMenu's itemWithTitle:"Rebind HDMI TV…"
     my assertThat(rebindItem is not missing value, "HDMI rebinding must be available in the full menu")
     my assertThat((rebindItem's action() as text) is "rebindHDMITV:", "HDMI rebinding must have its own action")

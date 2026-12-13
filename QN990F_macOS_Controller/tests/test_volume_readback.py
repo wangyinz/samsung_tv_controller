@@ -19,6 +19,17 @@ spec.loader.exec_module(rb)
 
 
 class ReadbackTests(unittest.TestCase):
+    def test_ip_remote_first_and_cloud_fallback_on_connection_failure(self):
+        self.r.ip_remote = Mock()
+        self.r.ip_remote.get.return_value = 11
+        self.assertEqual(self.r.read(self.fence,sync_remote=True)[::2], (11,"IP Remote"))
+        self.refresh.assert_not_called()
+        self.ddc.assert_not_called()
+        self.r.ip_remote.get.side_effect = TimeoutError
+        self.cloud.side_effect = lambda: (9,time.time())
+        self.assertEqual(self.r.read(self.fence,sync_remote=True)[::2], (9,"SmartThings refresh"))
+        self.refresh.assert_called_once()
+
     def setUp(self):
         self.ddc, self.upnp = Mock(return_value=None), Mock(return_value=None)
         self.cloud = Mock(return_value=(17, time.time() - 20*86400))
