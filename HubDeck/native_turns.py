@@ -110,6 +110,20 @@ def plugin_peer(port):
     return None, None
 
 
+def _stream_deck_plugin(pid):
+    """A HubDeck-launched Stream Deck plugin registers its own UUID, not 'api'."""
+    if not pid.isdigit():
+        return False
+    where = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", pid, "-d", "cwd", "-Fn"],
+                           capture_output=True, timeout=2)
+    if where.returncode or where.stderr:
+        return False
+    roots = [Path(s[1:]) for s in where.stdout.decode(errors="replace").splitlines() if s.startswith("n")]
+    plugins = Path.home() / "Library/Application Support/dev.hubdeck.app/plugins"
+    return (len(roots) == 1 and roots[0].parent == plugins and roots[0].suffix.lower() == ".sdplugin"
+            and (roots[0] / "manifest.json").is_file())
+
+
 def available_listener(port, client_port=None):
     # HubDeck 0.2.5 has a single WS recipient named "api". Do not take a
     # possibly occupied slot. When recovering, exclude only our own connection.
@@ -129,7 +143,7 @@ def available_listener(port, client_port=None):
                   "-eq 'hubdeck') {exit 0}; exit 1")
         return subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
                               capture_output=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW).returncode == 0
-    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", f"-iTCP@127.0.0.1:{port}", "-FpcnT"],
+    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", f"-iTCP@127.0.0.1:{port}", "-FpcRnT"],
                             capture_output=True, timeout=3)
     if result.returncode or result.stderr:
         return False
@@ -140,10 +154,13 @@ def available_listener(port, client_port=None):
         own = {f"{server}->{client}", f"{client}->{server}"}
     name = command = pid = ""
     connections = set()
-    listening = False
+    listener_pid = None
+    parents = {}
     for field in result.stdout.decode(errors="replace").splitlines():
         if field.startswith("p"):
             pid = field[1:]
+        elif field.startswith("R"):
+            parents[pid] = field[1:]
         elif field.startswith("c"):
             command = field[1:].lower()
         elif field.startswith("f"):
@@ -153,12 +170,21 @@ def available_listener(port, client_port=None):
         elif field == "TST=ESTABLISHED":
             connections.add((pid, name))
         elif field == "TST=LISTEN" and command == "hubdeck":
-            listening = True
+            listener_pid = pid
+    if not listener_pid:
+        return False
     if plugin_port:
         client, server = f"127.0.0.1:{plugin_port}", f"127.0.0.1:{port}"
         if (str(plugin_pid), f"{client}->{server}") in connections:
             own.update((f"{client}->{server}", f"{server}->{client}"))
-    return listening and all(name in own for _, name in connections)
+    for pid, name in connections:
+        if name in own or parents.get(pid) != listener_pid:
+            continue
+        client, _, server = name.partition("->")
+        if (server == f"127.0.0.1:{port}" and (listener_pid, f"{server}->{client}") in connections
+                and _stream_deck_plugin(pid)):
+            own.update((name, f"{server}->{client}"))
+    return all(name in own for _, name in connections)
 
 
 class NativeTurns:

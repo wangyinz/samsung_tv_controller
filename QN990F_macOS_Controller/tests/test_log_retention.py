@@ -110,7 +110,10 @@ class LogRetentionTests(unittest.TestCase):
     def test_windows_crlf_translation_is_counted_before_rollover(self):
         for platform in ("macOS", "Windows"):
             with self.subTest(platform=platform):
-                _, logger, _ = self.logging_for(platform)
+                directory, logger, _ = self.logging_for(platform)
+                # The Windows handler opens lazily. Our mock replaces the
+                # stream, so explicitly create the file its size represents.
+                (directory / "controller.log").touch()
                 handler = logger.handlers[0]
                 record = logger.makeRecord(logger.name, logging.INFO, __file__, 1,
                                            "first\nsecond\n\U0001f4fa", (), None)

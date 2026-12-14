@@ -197,6 +197,28 @@ class StockHubDeckTests(unittest.TestCase):
         available.assert_called_once_with(47777, 48888)
         self.deliver.assert_not_called()
 
+    def test_stream_deck_child_can_coexist_but_unrelated_api_client_still_blocks(self):
+        active = (b"p22\nR1\nchubdeck\nf5\nn127.0.0.1:47777\nTST=LISTEN\n"
+                  b"f6\nn127.0.0.1:47777->127.0.0.1:48888\nTST=ESTABLISHED\n"
+                  b"p33\nR22\ncnode\nf7\nn127.0.0.1:48888->127.0.0.1:47777\nTST=ESTABLISHED\n")
+        plugin = self.profiles / "Library/Application Support/dev.hubdeck.app/plugins/example.sdPlugin"
+        plugin.mkdir(parents=True)
+        manifest = plugin / "manifest.json"
+        manifest.write_text("{}")
+        def lsof(args, **kwargs):
+            output = f"p33\nfcwd\nn{plugin}\n".encode() if "cwd" in args else active
+            return SimpleNamespace(returncode=0, stderr=b"", stdout=output)
+        with mock.patch.object(turns.sys, "platform", "darwin"), mock.patch.object(Path, "home", return_value=self.profiles), \
+             mock.patch.object(turns.subprocess, "run", side_effect=lsof):
+            self.assertTrue(turns.available_listener(47777))
+            manifest.unlink()
+            self.assertFalse(turns.available_listener(47777))
+            manifest.write_text("{}")
+            active = active.replace(b"R22", b"R99")
+            self.assertFalse(turns.available_listener(47777))
+            active += b"p44\nR1\ncother\nf8\nn127.0.0.1:49999->127.0.0.1:47777\nTST=ESTABLISHED\n"
+            self.assertFalse(turns.available_listener(47777))
+
     def test_macos_listener_check_excludes_both_ends_of_only_our_socket(self):
         active = (b"p11\ncpython3.12\nf4\nn127.0.0.1:48888->127.0.0.1:47777\nTST=ESTABLISHED\n"
                   b"p22\nchubdeck\nf5\nn127.0.0.1:47777\nTST=LISTEN\n"
