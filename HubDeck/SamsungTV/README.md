@@ -92,8 +92,13 @@ menu and turn **Samsung TV Remote Dial → Left / right**.
   changes. Fast turns are combined per control, and opposing turns cancel.
   A remote-key burst is limited to ten steps. For an **existing system-volume
   knob**, use the separate [native observer](../README.md) instead.
-  TV volume feedback shows the confirmed level. If no timely reading is
-  available, it shows the signed step count and `level unavailable`.
+  SmartThings shows the signed step count first. After a successful batch,
+  `≈` marks a display-only estimate based on a report less than 31 minutes
+  old. A fresh readback replaces it with the confirmed level. With no usable
+  report, only the steps are shown. Estimates never drive TV commands.
+  HubDeck 0.2.5 can omit the tap event when a double press is assigned.
+  For volume dials with a double binding and no hold binding, the plugin
+  waits briefly for a second release before treating a lone release as mute.
 - **Samsung TV Button** sends a single named action: controller status, mute controls,
   playback, navigation, Settings, Tools, Home, Back, OK, Exit, Guide, Info,
   channel list, Source, Picture Off, Restore picture, or computer picture reset.

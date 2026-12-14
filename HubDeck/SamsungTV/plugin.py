@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 import uuid
+from pathlib import Path
 
 if __package__:
     from .protocol import PLUGIN_ID, CATALOG, PICTURE_CLICK_FIELDS, app_dir, read, write, fresh, validate
@@ -40,6 +41,57 @@ def decode(event):
     if target not in ("auto", "tv", "ip"):
         return None
     return dict(context=context, action=action, control=control, step=step, ticks=ticks, at=time.time(), target=target)
+
+
+class VolumeTaps:
+    """HubDeck 0.2.5 drops tap-down for plugin controls with a double binding."""
+    def __init__(self, hub):
+        self.hub = hub
+        self.down = set()
+        self.pending = {}
+
+    def binding(self, base):
+        try:
+            pid = json.loads((self.hub / "settings.json").read_bytes())["active"]
+            if not isinstance(pid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", pid):
+                return None
+            controls = json.loads((self.hub / "profiles" / (pid + ".json")).read_bytes())["controls"]
+            binding = controls[base]
+            if (binding["action"] == PLUGIN_ID + "/rocker"
+                    and binding.get("params", {}).get("control", "volume") == "volume"
+                    and base + ":double" in controls and base + ":hold" not in controls):
+                return pid
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
+            pass
+        return None
+
+    def observe(self, event, now):
+        context, kind = event.get("context"), event.get("event")
+        if not isinstance(context, str) or not ROTARY_CONTEXT.fullmatch(context):
+            return
+        base, _, suffix = context.partition(":")
+        if kind in ("willAppear", "willDisappear"):
+            self.pending.pop(base, None)
+            self.down.discard(base)
+        elif kind == "keyDown":
+            if not self.pending.pop(base, None):
+                self.down.add(base)
+        elif kind == "keyUp" and not suffix:
+            if base in self.down:
+                self.down.discard(base)
+            elif (not self.pending.pop(base, None) and event.get("action") == "rocker"
+                  and isinstance(event.get("settings", {}), dict)
+                  and event.get("settings", {}).get("control", "volume") == "volume"):
+                pid = self.binding(base)
+                if pid:
+                    self.pending[base] = (now + .48, pid)
+
+    def due(self, now):
+        for base, (deadline, pid) in list(self.pending.items()):
+            if now >= deadline:
+                del self.pending[base]
+                if now - deadline < .3 and self.binding(base) == pid:
+                    yield dict(event="keyDown", context=base, action="rocker", settings={"control": "volume"})
 
 
 class HeldRotaries:
@@ -177,6 +229,20 @@ def feedback_message(job, result):
     return message
 
 
+def dial_feedback(status, result):
+    if (status.get("session") != result["volume_session"] or not status.get("available")
+            or status.get("generation") != result["generation"] or status.get("state") != "ready"):
+        return None
+    level = status.get("value")
+    if type(level) is int and 0 <= level <= 100 and status.get("source") not in (
+            "unknown", "last_set", "last_report", "pending"):
+        return {"caption": f"TV volume {level}", "value": level / 100}
+    estimate = status.get("dial_estimate")
+    if (isinstance(estimate, list) and len(estimate) == 2 and fresh(estimate[1], 1860)
+            and type(estimate[0]) is int and 0 <= estimate[0] <= 100):
+        return {"caption": f"TV volume ≈{estimate[0]}"}
+
+
 def run():
     import websocket
     port = int(os.environ["HUBDECK_PORT"])
@@ -185,10 +251,11 @@ def run():
     root = app_dir()
     gestures, holds, stop = Gestures(), HeldRotaries(), threading.Event()
     clicks = PictureClicks()
+    taps = VolumeTaps(Path(__file__).resolve().parents[2])
     with socket.create_connection(("127.0.0.1", port), timeout=4) as sock:
         ws = websocket.WebSocket()
         ws.connect(f"ws://127.0.0.1:{port}", socket=sock, timeout=4, redirect_limit=0)
-        ws.settimeout(.5)
+        ws.settimeout(.1)
         ws.send(json.dumps(dict(event="register", plugin=PLUGIN_ID, token=os.environ.pop("HUBDECK_TOKEN"))))
         peer = root / "hubdeck-plugin-peer.json"
         ident = dict(server=port, client=sock.getsockname()[1], pid=os.getpid())
@@ -213,6 +280,21 @@ def run():
                 feedback = feedback_message(job, result)
                 try:
                     ws.send(json.dumps(feedback))
+                    if result.get("volume_session"):
+                        deadline = time.monotonic() + 24
+                        while time.monotonic() < deadline and not stop.is_set():
+                            with gestures.lock:
+                                if gestures.items or views.get(job["context"]) != job["view"]:
+                                    break
+                                gestures.lock.wait(.15)
+                                if gestures.items or views.get(job["context"]) != job["view"]:
+                                    break
+                            update = dial_feedback(read(root / "volume-status.json"), result)
+                            if update and update["caption"] != feedback["caption"]:
+                                feedback = feedback_message(job, update)
+                                ws.send(json.dumps(feedback))
+                                if "value" in update:
+                                    break
                 except (OSError, websocket.WebSocketException):
                     stop.set()
 
@@ -220,6 +302,10 @@ def run():
         thread.start()
         try:
             while not stop.is_set():
+                for tap in taps.due(time.monotonic()):
+                    job = decode(tap)
+                    job["view"] = views.setdefault(job["context"], uuid.uuid4().hex)
+                    gestures.add(job)
                 try:
                     raw = ws.recv()
                 except websocket.WebSocketTimeoutException:
@@ -234,6 +320,7 @@ def run():
                     continue
                 if not isinstance(event, dict):
                     continue
+                taps.observe(event, time.monotonic())
                 event = holds.route(event, time.monotonic())
                 kind, context = event.get("event"), event.get("context")
                 if kind in ("willAppear", "willDisappear") and isinstance(context, str):

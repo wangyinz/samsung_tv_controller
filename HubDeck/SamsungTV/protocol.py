@@ -63,7 +63,7 @@ def manifest(windows):
     add("ipMode", "Samsung TV Advanced Modes", "Extra settings need IP Remote. Picture, sound and input use the same automatic routing as Samsung TV Mode & Source.", "settings")
     add("rocker", "Samsung TV Remote Dial", "Turn for relative steps. Use Left / right on a TV settings slider and press for OK.", "volume-2")
     add("button", "Samsung TV Button", "Send one command through Samsung TV Controller.", "tv")
-    return dict(id=PLUGIN_ID, name="Samsung TV Controller", version="1.4.0",
+    return dict(id=PLUGIN_ID, name="Samsung TV Controller", version="1.4.1",
                 command="cmd.exe /d /c launch.cmd" if windows else "./launch",
                 permissions=["files", "network"], actions=actions)
 

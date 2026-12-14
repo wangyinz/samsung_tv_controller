@@ -378,7 +378,7 @@ class PluginTests(unittest.TestCase):
     def test_picture_cycle_uses_every_catalog_control_in_numeric_slot_order(self):
         for windows in (True, False):
             manifest = protocol.manifest(windows)
-            self.assertEqual(manifest["version"], "1.4.0")
+            self.assertEqual(manifest["version"], "1.4.1")
             picture = next(action for action in manifest["actions"] if action["id"] == "picture")
             params = picture["params"]
             self.assertEqual([param["key"] for param in params[:3]], ["control", "target", "step"])
@@ -484,6 +484,7 @@ class PluginTests(unittest.TestCase):
 
     def test_explicit_remote_dial_routes_relative_steps_to_each_platform_worker(self):
         self.tv.ip_mixer = True
+        self.ctrl.ip_remote = self.tv
         self.tv.commit.return_value = (True, 0)
         for platform in ("macOS","Windows"):
             worker = load_worker(platform)
@@ -509,6 +510,56 @@ class PluginTests(unittest.TestCase):
             v._stop.set()
             self.assertFalse(v.plugin_steps(1))
         self.assertEqual([call.args[2] for call in self.tv.commit.call_args_list], [-2, -2])
+
+    def test_cloud_dial_releases_and_normal_clicks_send_one_mute(self):
+        (self.root / "profiles").mkdir()
+        protocol.write(self.root / "settings.json", {"active":"deck"})
+        controls = {"knobs.2": {"action":protocol.PLUGIN_ID + "/rocker", "params":{"control":"volume"}},
+                    "knobs.2:double": {"action":"core.audioDevice"}}
+        protocol.write(self.root / "profiles/deck.json", {"controls":controls})
+        taps = plugin.VolumeTaps(self.root)
+        up = dict(context="knobs.2", action="rocker", event="keyUp")
+        taps.observe(up, 1)
+        self.assertFalse(list(taps.due(1.2)))
+        tap, = taps.due(1.6)
+        self.adapter.execute(plugin.decode(tap))
+        cmd, = self.tv._run.call_args.kwargs["api_request"][2]["commands"]
+        self.assertEqual(cmd["arguments"][1]["x.com.samsung.tv.keyvalue"], "KEY_MUTE")
+        taps.observe(up, 2)
+        taps.observe(up, 2.15)
+        taps.observe(dict(up, event="keyDown"), 3)
+        taps.observe(up, 3.1)
+        self.assertFalse(list(taps.due(3.7)))
+        taps.observe(up, 4)
+        taps.observe(dict(up, event="willDisappear"), 4.1)
+        self.assertFalse(list(taps.due(4.6)))
+
+    def test_cloud_dial_estimates_then_confirms_without_seeding_writes(self):
+        self.tv.authorization_required.return_value = False
+        self.tv.send_volume_steps.return_value = True
+        for platform in ("macOS","Windows"):
+            reader = SimpleNamespace(last_cloud_sample=(10, time.time()-600))
+            with mock.patch.object(threading.Thread, "start"):
+                v = load_worker(platform)({"tv_volume_refresh_seconds":30,"tv_volume_floor":10},
+                                          self.tv, menu_dir=self.root, reader=reader)
+            self.ctrl.volume = v
+            for step, expected in ((2,12),(-1,11)):
+                result = self.adapter.execute(tick("rocker","volume",step))
+                v._buffer_deadline = time.monotonic() - 1
+                v._flush_volume_buffer(0)
+                status = protocol.read(self.root / "volume-status.json")
+                self.assertIsNone(status["value"])
+                self.assertEqual(plugin.dial_feedback(status,result)["caption"], f"TV volume ≈{expected}")
+                self.assertIsNone(plugin.dial_feedback(dict(status, session="different"), result))
+                self.assertIsNone(plugin.dial_feedback(dict(status, dial_estimate=[17,time.time()-3600]),result))
+                confirmed = dict(status, value=13, source="SmartThings")
+                self.assertEqual(plugin.dial_feedback(confirmed,result)["value"], .13)
+            v._inflight = "relative"
+            following = self.adapter.execute(tick("rocker","volume",1))
+            self.assertEqual(following["generation"], result["generation"] + 2)
+            self.assertIsNone(plugin.dial_feedback(confirmed, following))
+            v._stop.set()
+        self.tv.set_volume.assert_not_called()
 
     def test_volume_feedback_never_replays_a_turn_without_readback(self):
         volume = self.ctrl.volume

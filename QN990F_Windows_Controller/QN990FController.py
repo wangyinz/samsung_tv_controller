@@ -2558,6 +2558,8 @@ class VolumeCoordinator:
         # Do not use a previous session's estimate as a new keypress baseline.
         self._volume_as_of = time.time()
         self._volume_write_generation = 0
+        self._dial_estimate = None
+        self._dial_fence = 0.0
         self._volume_is_local = False
         self._inflight = None
         self._relative_delta = None
@@ -2629,6 +2631,8 @@ class VolumeCoordinator:
                 "state": state,
                 "message": message,
                 "value": self._tv_volume,
+                "generation": self._volume_write_generation,
+                "dial_estimate": self._dial_estimate,
                 "source": ("pending" if absolute_pending else "last_set" if self._volume_is_local else "last_report" if last_report
                            else self._read_source) if self._tv_volume is not None else "unknown",
                 "request_id": self._menu_completed_id,
@@ -2783,6 +2787,8 @@ class VolumeCoordinator:
     def disconnected(self) -> None:
         with self._lock:
             self._menu_hdmi_connected = False
+            self._dial_estimate = None
+            self._dial_fence = time.time()
             self._connection_epoch += 1
             self._tv_volume = None
             self._volume_as_of = max(time.time(), self._volume_as_of)
@@ -2815,14 +2821,29 @@ class VolumeCoordinator:
             self._key_batch_limit = now + self.MAX_KEY_BATCH_SECONDS
         self._buffer_deadline = min(now + self.BUFFER_SECONDS, self._key_batch_limit)
 
+    def _update_dial_estimate(self, success, steps, target, verified):
+        # Display only. Do not extend the sample lifetime on relative writes.
+        base = self._dial_estimate
+        sample = getattr(self._reader, "last_cloud_sample", None)
+        if (isinstance(sample, tuple) and sample[1] > self._dial_fence
+                and (not base or sample[1] > base[1])):
+            base = sample
+        self._dial_fence = time.time()
+        self._dial_estimate = None
+        if success:
+            if verified is not None or steps is None:
+                self._dial_estimate = (verified if verified is not None else target, self._dial_fence)
+            elif base and 0 <= self._dial_fence - base[1] < 1860:
+                self._dial_estimate = (max(0, min(100, base[0] + steps)), base[1])
+
     def plugin_steps(self, steps):
         """Queue relative TV steps and return a marker for their readback."""
         with self._lock:
-            if (self._stop.is_set() or not self._menu_hdmi_connected or self._inflight
+            if (self._stop.is_set() or not self._menu_hdmi_connected or self._inflight == "absolute"
                     or (self._buffer_deadline and self._relative_delta is None)):
                 return None
             self._queue_relative_locked(steps)
-            return self._connection_epoch, self._volume_write_generation
+            return self._connection_epoch, self._volume_write_generation + int(self._inflight == "relative")
 
     def plugin_level_after(self, marker, timeout=1.2):
         """Wait briefly for the existing readback path to confirm the level."""
@@ -2908,6 +2929,7 @@ class VolumeCoordinator:
                 self._inflight = None
                 self._volume_as_of = max(time.time(), self._volume_as_of)
                 self._volume_write_generation += 1
+                self._update_dial_estimate(success, steps, target, verified_level)
                 self._volume_is_local = bool(success and steps is None)
                 self._last_accepted_volume = (target, self._volume_as_of) if self._volume_is_local else None
                 if request_id == self._menu_request_id:
@@ -3053,6 +3075,7 @@ class VolumeCoordinator:
             fresh = reported_at >= fence if source in {"HDMI DDC", "LAN UPnP", "IP Remote"} else reported_at > fence
             if fresh and reported_at <= now and now - reported_at <= self.MAX_REPORT_AGE:
                 self._tv_volume = value
+                self._dial_estimate = (value, reported_at)
                 self._volume_as_of = reported_at
                 self._volume_is_local = False
                 self._read_source = source

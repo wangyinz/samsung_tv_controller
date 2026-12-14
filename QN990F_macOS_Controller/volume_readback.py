@@ -189,9 +189,18 @@ class VolumeReadback:
         self.retry_at = {}
         self.refresh_after = 0.0
         self.last_cloud_refresh = float("-inf")
+        self.last_cloud_sample = None
         self.previous_direct = {}
         self.checked_write = {}
         self.disputed = {}
+
+    def _cloud_sample(self):
+        report = self.cloud()
+        # The dial may label a cached sample as an estimate. It must never
+        # pass the write fence or become a keyboard/slider baseline.
+        if report and report[1] <= time.time() and (not self.last_cloud_sample or report[1] > self.last_cloud_sample[1]):
+            self.last_cloud_sample = report
+        return report
 
     def read(self, fence, demand=False, *, known=None, last_set=None, valid=lambda: True,
              after_write=False, sync_remote=False, prefer_direct=False):
@@ -253,7 +262,7 @@ class VolumeReadback:
             return None
         if not self.cloud or not allowed():
             return None
-        report = self.cloud()
+        report = self._cloud_sample()
         if recent(report) and allowed():
             return (*report, "SmartThings")
         if report and report == known and 0 <= time.time() - report[1] <= 120:
@@ -286,7 +295,7 @@ class VolumeReadback:
             if self.stop.wait(delay) or not allowed():
                 return None
             try:
-                report = self.cloud()
+                report = self._cloud_sample()
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 self.logger.info("SmartThings volume GET unavailable: %s", type(exc).__name__)
                 continue

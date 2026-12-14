@@ -273,11 +273,14 @@ class Bridge:
             return feedback("TV volume busy")
         # The volume reader also uses the operation lock to check eligibility.
         # Leave it free while the existing volume worker completes the batch.
+        session = getattr(volume, "_menu_session", None)
+        if self.cloud and not self.ip and isinstance(session, str):
+            return dict(caption=f"TV volume {ticks:+d}", volume_session=session, generation=marker[1] + 1)
         level = volume.plugin_level_after(marker) if isinstance(marker, tuple) else None
         if not allowed():
             return feedback("TV unavailable")
         if type(level) is int and 0 <= level <= 100:
-            return feedback(f"TV volume {level}")
+            return dict(caption=f"TV volume {level}", value=level / 100)
         return feedback(f"TV volume {ticks:+d} • level unavailable")
 
     def execute(self, job):
