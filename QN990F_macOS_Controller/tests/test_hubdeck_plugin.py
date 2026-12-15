@@ -585,6 +585,45 @@ class PluginTests(unittest.TestCase):
             self.assertIsNone(protocol.read(self.root / "volume-status.json")["display_estimate"])
             v._stop.set()
 
+    def test_unchanged_refresh_matches_only_completed_round_trips(self):
+        self.tv.authorization_required.return_value = False
+        for platform in ("macOS", "Windows"):
+            stop = mock.Mock()
+            stop.is_set.return_value = stop.wait.return_value = False
+            cloud = mock.Mock(return_value=(10, time.time() - 60))
+            refresh = mock.Mock(return_value=True)
+            reader = vr.VolumeReadback(None, None, cloud, refresh, lambda: True, stop, self.api.logger)
+            with mock.patch.object(threading.Thread, "start"):
+                v = load_worker(platform)({"tv_volume_refresh_seconds":30,"tv_volume_floor":10},
+                                          self.tv, menu_dir=self.root, reader=reader)
+
+            def status():
+                v._publish_menu_status()
+                return protocol.read(self.root / "volume-status.json")
+
+            def sync():
+                self.assertIsNone(reader.read(time.time(), sync_remote=True))
+                return status()
+
+            sync()
+            for delta in (3, -3, 1, -1):
+                v._update_dial_estimate(True, delta, None, None)
+            self.assertIsNone(status()["value"])  # A pre-write refresh does not count.
+            refresh.return_value = False
+            self.assertIsNone(sync()["value"])
+            refresh.return_value = True
+            matched = sync()
+            self.assertEqual((matched["source"], matched["value"]), ("matched", 10))
+            self.assertEqual(plugin.dial_feedback(matched, dict(volume_session=matched["session"],
+                                                                generation=0))["value"], .1)
+            self.assertFalse(v._has_key_baseline())
+            v._update_dial_estimate(True, -1, None, None)
+            self.assertIsNone(sync()["value"])
+            self.assertEqual(status()["display_estimate"], 9)
+            v._update_dial_estimate(False, 1, None, None)
+            self.assertIsNone(sync()["value"])
+            v._stop.set()
+
     def test_volume_feedback_never_replays_a_turn_without_readback(self):
         volume = self.ctrl.volume
         volume.plugin_steps.return_value = (1, 2)

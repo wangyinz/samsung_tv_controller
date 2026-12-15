@@ -2165,7 +2165,12 @@ class VolumeCoordinator:
             else:
                 state, message = "ready", (f"Read via {self._read_source}." if self._read_source else "")
             estimate = self._display_estimate() if available and state == "ready" and self._tv_volume is None else None
-            if estimate:
+            matched = (estimate is not None and
+                       getattr(self._reader, "matches_round_trip", lambda *_: False)(
+                           estimate, self._dial_steps, self._dial_fence) is True)
+            if matched:
+                message = "SmartThings matches the net adjustment; report time unchanged."
+            elif estimate:
                 age = int((time.time() - estimate[1]) // 60)
                 message = f"Estimated; last report {age} min ago. TV level unconfirmed."
             payload = {
@@ -2174,12 +2179,12 @@ class VolumeCoordinator:
                 "available": available,
                 "state": state,
                 "message": message,
-                "value": self._tv_volume,
+                "value": estimate[0] if matched else self._tv_volume,
                 "generation": self._volume_write_generation,
                 "dial_estimate": estimate,
-                "display_estimate": estimate[0] if estimate else None,
+                "display_estimate": estimate[0] if estimate and not matched else None,
                 "source": ("pending" if absolute_pending else "last_set" if self._volume_is_local else "last_report" if last_report
-                           else self._read_source) if self._tv_volume is not None else "unknown",
+                           else self._read_source) if self._tv_volume is not None else ("matched" if matched else "unknown"),
                 "request_id": self._menu_completed_id,
             }
             if payload == self._menu_last_status:

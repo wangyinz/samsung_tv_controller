@@ -44,6 +44,15 @@ class ReadbackTests(unittest.TestCase):
     def test_standalone_windows_installer_ships_identical_policy(self):
         self.assertEqual(src.read_bytes(), (ROOT / "QN990F_Windows_Controller/volume_readback.py").read_bytes())
 
+    def test_clipped_turns_cannot_validate_an_unchanged_cloud_level(self):
+        stamp = time.time() - 30
+        self.cloud.return_value = (100, stamp)
+        self.r.read(time.time(), sync_remote=True)
+        # At the ceiling, +1 is lost. The next -1 actually lowers the level.
+        steps = [(stamp + 1, 1), (stamp + 2, -1)]
+        self.assertFalse(self.r.matches_round_trip((100, stamp), steps, 0))
+        self.assertTrue(self.r.matches_round_trip((100, stamp), [(stamp + 1, -1), (stamp + 2, 1)], 0))
+
     def test_direct_zero_is_valid_and_skips_other_providers(self):
         self.ddc.return_value = 0
         v, stamp, source = self.r.read(self.fence, True)

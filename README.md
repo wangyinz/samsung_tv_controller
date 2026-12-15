@@ -409,7 +409,10 @@ overdue sync resumes when the bound TV is awake.
 When a SmartThings report arrives during a burst, the menus and HubDeck
 can show **≈** for an estimate based on that report and later successful
 steps. Only the last 64 batches are retained in memory. Reports expire for
-this purpose after 31 minutes. Estimates never seed absolute volume commands.
+this purpose after 31 minutes. If the successful steps return to the original
+level without clipping and a subsequent refresh reads the same report, the
+menus show the matching number without **≈**. The report timestamp stays
+unchanged. Neither estimates nor matches seed absolute volume commands.
 
 A failed DDC or UPnP reader backs off for five minutes. An unchanged direct reading
 which contradicts a later local setting is skipped until it changes or reflects

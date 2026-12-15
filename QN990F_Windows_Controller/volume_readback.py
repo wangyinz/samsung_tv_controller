@@ -190,6 +190,7 @@ class VolumeReadback:
         self.refresh_after = 0.0
         self.last_cloud_refresh = float("-inf")
         self.last_cloud_sample = None
+        self._refresh_check = None
         self.previous_direct = {}
         self.checked_write = {}
         self.disputed = {}
@@ -201,6 +202,26 @@ class VolumeReadback:
         if report and report[1] <= time.time() and (not self.last_cloud_sample or report[1] > self.last_cloud_sample[1]):
             self.last_cloud_sample = report
         return report
+
+    def matches_round_trip(self, estimate, steps, history_start):
+        """Display agreement only; never manufacture a fresh measurement."""
+        check = self._refresh_check
+        if not check or not estimate or not steps:
+            return False
+        requested, report = check
+        if report != self.last_cloud_sample or report != estimate:
+            return False
+        level, stamp = report
+        if not history_start < stamp < steps[-1][0] <= requested:
+            return False
+        # A clipped step at a volume limit is not reversible.
+        current = level
+        for completed, delta in steps:
+            if completed > stamp:
+                current += delta
+                if not 0 <= current <= 100:
+                    return False
+        return current == level
 
     def read(self, fence, demand=False, *, known=None, last_set=None, valid=lambda: True,
              after_write=False, sync_remote=False, prefer_direct=False):
@@ -290,6 +311,7 @@ class VolumeReadback:
         # does not implement refresh or the refresh failed. Never retry the POST.
         if not refreshed and not scheduled:
             return None
+        check = None
         candidate = None
         for delay in ((1, 2) if refreshed else (0,)):
             if self.stop.wait(delay) or not allowed():
@@ -299,6 +321,8 @@ class VolumeReadback:
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 self.logger.info("SmartThings volume GET unavailable: %s", type(exc).__name__)
                 continue
+            if refreshed and report and allowed():
+                check = (requested, report)
             if recent(report) and allowed():
                 if refreshed and report[1] >= requested:
                     return (*report, "SmartThings refresh")
@@ -308,7 +332,10 @@ class VolumeReadback:
                     return (*report, "SmartThings")
                 if scheduled and (candidate is None or report[1] > candidate[1]):
                     candidate = (*report, "SmartThings")
-        return candidate if candidate and allowed() else None
+        if allowed():
+            self._refresh_check = check
+            return candidate
+        return None
 
 
 def menu_read_requested(directory, session, previous):
