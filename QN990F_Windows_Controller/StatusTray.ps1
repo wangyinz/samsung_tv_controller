@@ -576,11 +576,17 @@ try {
                 return
             }
         }
-        if ($null -ne $Info.value) {
+        $Level = $Info.value
+        $Prefix = ""
+        if ($Available -and $null -eq $Level -and $Info.PSObject.Properties["display_estimate"]) {
+            $Level = $Info.display_estimate
+            $Prefix = [string][char]0x2248
+        }
+        if ($null -ne $Level) {
             $script:VolumeSyncing = $true
-            try { $VolumeSlider.Value = [Math]::Min(100, [Math]::Max(0, [int]$Info.value)) }
+            try { $VolumeSlider.Value = [Math]::Min(100, [Math]::Max(0, [int]$Level)) }
             finally { $script:VolumeSyncing = $false }
-            $TVVolumeLabel.Text = [string][int]$VolumeSlider.Value
+            $TVVolumeLabel.Text = $Prefix + [string][int]$VolumeSlider.Value
         } else {
             $TVVolumeLabel.Text = [string][char]0x2014
         }

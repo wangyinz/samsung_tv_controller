@@ -166,9 +166,14 @@ on refreshVolume()
         end if
     end if
     set level to info's objectForKey:"value"
+    set prefixText to "TV volume: "
+    if isAvailable and (level is missing value or (level's isKindOfClass:(current application's NSNull)) as boolean) then
+        set level to info's objectForKey:"display_estimate"
+        set prefixText to "TV volume: ≈"
+    end if
     if level is not missing value and (level's isKindOfClass:(current application's NSNumber)) as boolean then
         volumeSlider's setIntegerValue:(level as integer)
-        volumeValueLabel's setStringValue:("TV volume: " & (level as integer) & " / 100")
+        volumeValueLabel's setStringValue:(prefixText & (level as integer) & " / 100")
     else
         volumeValueLabel's setStringValue:"TV volume: unknown"
     end if

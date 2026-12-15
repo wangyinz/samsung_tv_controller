@@ -561,6 +561,30 @@ class PluginTests(unittest.TestCase):
             v._stop.set()
         self.tv.set_volume.assert_not_called()
 
+    def test_menu_reconciles_a_report_from_inside_a_completed_burst(self):
+        self.tv.authorization_required.return_value = False
+        for platform in ("macOS", "Windows"):
+            reader = SimpleNamespace(last_cloud_sample=None)
+            with mock.patch.object(threading.Thread, "start"):
+                v = load_worker(platform)({"tv_volume_refresh_seconds":30,"tv_volume_floor":10},
+                                          self.tv, menu_dir=self.root, reader=reader)
+            with mock.patch.object(time, "time", return_value=time.time() - 20):
+                v._update_dial_estimate(True, -2, None, None)
+            stamp = v._dial_steps[-1][0]
+            v._update_dial_estimate(True, 1, None, None)
+            v._update_dial_estimate(True, -3, None, None)
+            reader.last_cloud_sample = (10, stamp)
+            for _ in range(2):
+                v._publish_menu_status()
+                status = protocol.read(self.root / "volume-status.json")
+                self.assertEqual(status["display_estimate"], 8)
+                self.assertIsNone(status["value"])
+                self.assertFalse(v._has_key_baseline())
+            v._update_dial_estimate(False, 1, None, None)
+            v._publish_menu_status()
+            self.assertIsNone(protocol.read(self.root / "volume-status.json")["display_estimate"])
+            v._stop.set()
+
     def test_volume_feedback_never_replays_a_turn_without_readback(self):
         volume = self.ctrl.volume
         volume.plugin_steps.return_value = (1, 2)

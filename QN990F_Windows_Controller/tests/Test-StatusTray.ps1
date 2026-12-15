@@ -193,6 +193,14 @@ try {
     Update-VolumeStatus $true 123
     Assert-True ($VolumeSlider.IsEnabled -and $VolumeSlider.Value -eq 14) "Initial TV volume"
     Assert-True (-not (Test-Path -LiteralPath $VolumeRequestPath)) "Status synchronization must not submit requests"
+    $Status.value = $null; $Status.display_estimate = 8
+    Write-TestStatus
+    Update-VolumeStatus $true 123
+    Assert-True ($TVVolumeLabel.Text -eq ([string][char]0x2248 + "8") -and $VolumeSlider.Value -eq 8) "Label estimates"
+    $Status.value = 14
+    Write-TestStatus
+    Update-VolumeStatus $true 123
+    Assert-True ($TVVolumeLabel.Text -eq "14") "Prefer verified level"
     $AppDir = $TestDir
     Request-VolumeRead
     Request-VolumeRead

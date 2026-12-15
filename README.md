@@ -406,6 +406,11 @@ overdue sync resumes when the bound TV is awake.
    fresh status can satisfy the check without a refresh. A command receipt
    alone is never taken as a volume measurement.
 
+When a SmartThings report arrives during a burst, the menus and HubDeck
+can show **≈** for an estimate based on that report and later successful
+steps. Only the last 64 batches are retained in memory. Reports expire for
+this purpose after 31 minutes. Estimates never seed absolute volume commands.
+
 A failed DDC or UPnP reader backs off for five minutes. An unchanged direct reading
 which contradicts a later local setting is skipped until it changes or reflects
 a subsequent setting. If no reader can verify a number, the menu retains the

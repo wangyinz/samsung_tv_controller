@@ -2103,6 +2103,7 @@ class VolumeCoordinator:
         self._volume_write_generation = 0
         self._dial_estimate = None
         self._dial_fence = 0.0
+        self._dial_steps = []
         self._estimate_valid_until = 0.0
         self._buffer_start_volume = None
         self._buffer_deadline = 0.0
@@ -2163,6 +2164,10 @@ class VolumeCoordinator:
                 state, message = "ready", f"Last reported via {self._read_source}; current TV level unconfirmed."
             else:
                 state, message = "ready", (f"Read via {self._read_source}." if self._read_source else "")
+            estimate = self._display_estimate() if available and state == "ready" and self._tv_volume is None else None
+            if estimate:
+                age = int((time.time() - estimate[1]) // 60)
+                message = f"Estimated; last report {age} min ago. TV level unconfirmed."
             payload = {
                 "session": self._menu_session,
                 "pid": os.getpid(),
@@ -2171,7 +2176,8 @@ class VolumeCoordinator:
                 "message": message,
                 "value": self._tv_volume,
                 "generation": self._volume_write_generation,
-                "dial_estimate": self._dial_estimate,
+                "dial_estimate": estimate,
+                "display_estimate": estimate[0] if estimate else None,
                 "source": ("pending" if absolute_pending else "last_set" if self._volume_is_local else "last_report" if last_report
                            else self._read_source) if self._tv_volume is not None else "unknown",
                 "request_id": self._menu_completed_id,
@@ -2269,6 +2275,7 @@ class VolumeCoordinator:
             self._menu_hdmi_connected = False
             self._dial_estimate = None
             self._dial_fence = time.time()
+            self._dial_steps.clear()
             self._epoch += 1
             self._tv_volume = None
             self._volume_as_of = max(time.time(), self._volume_as_of)
@@ -2364,20 +2371,37 @@ class VolumeCoordinator:
             self._key_batch_limit = now + self.MAX_KEY_BATCH_SECONDS
         self._buffer_deadline = min(now + self.BUFFER_SECONDS, self._key_batch_limit)
 
-    def _update_dial_estimate(self, success, steps, target, verified):
-        # Display only. Do not extend the sample lifetime on relative writes.
-        base = self._dial_estimate
+    def _display_estimate(self):
+        # A cloud GET may arrive several batches late. Apply only receipts
+        # newer than the sample, in order (clamping matters at 0 and 100).
         sample = getattr(self._reader, "last_cloud_sample", None)
-        if (isinstance(sample, tuple) and sample[1] > self._dial_fence
+        base = self._dial_estimate
+        now = time.time()
+        if (isinstance(sample, tuple) and self._dial_fence < sample[1] <= now
                 and (not base or sample[1] > base[1])):
-            base = sample
-        self._dial_fence = time.time()
-        self._dial_estimate = None
-        if success:
-            if verified is not None or steps is None:
-                self._dial_estimate = (verified if verified is not None else target, self._dial_fence)
-            elif base and 0 <= self._dial_fence - base[1] < 1860:
-                self._dial_estimate = (max(0, min(100, base[0] + steps)), base[1])
+            level, stamp = sample
+            for completed, delta in self._dial_steps:
+                if completed > stamp:
+                    level = max(0, min(100, level + delta))
+            base = self._dial_estimate = (level, stamp)
+        if base and 0 <= now - base[1] < 1860:
+            return base
+        return None
+
+    def _update_dial_estimate(self, success, steps, target, verified):
+        # Never use display estimates as a key baseline or an absolute target.
+        now = time.time()
+        if not success or verified is not None or steps is None:
+            self._dial_steps.clear()
+            self._dial_fence = now
+            self._dial_estimate = (verified if verified is not None else target, now) if success else None
+            return
+        base = self._display_estimate()
+        self._dial_steps.append((now, steps))
+        if len(self._dial_steps) > 64:
+            self._dial_fence = self._dial_steps.pop(0)[0]
+        if base:
+            self._dial_estimate = (max(0, min(100, base[0] + steps)), base[1])
 
     def plugin_steps(self, steps):
         """Queue relative TV steps and return a marker for their readback."""
@@ -2612,7 +2636,11 @@ class VolumeCoordinator:
                     and (not demand or not report or report[0] != self._tv_volume)):
                 return
             if report is None:
-                if sync and sync[1] == "connect":
+                cached = getattr(self._reader, "last_cloud_sample", None)
+                if (sync or ticket) and isinstance(cached, tuple):
+                    logger.info("Volume sync (%s): no fresh reading; last SmartThings level=%d age=%.0fs",
+                                sync[1] if sync else "adjustment", cached[0], now - cached[1])
+                elif sync and sync[1] == "connect":
                     logger.info("HDMI connection volume sync: no fresh report yet")
                 return False
             value, reported_at = report

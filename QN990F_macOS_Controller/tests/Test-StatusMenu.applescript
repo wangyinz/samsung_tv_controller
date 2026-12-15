@@ -113,6 +113,16 @@ on run argv
     if (current application's NSEvent's pressedMouseButtons()) is not 0 then
         return "PASS: " & assertions & " native AppKit assertions. SKIP: submission while a mouse button is held."
     end if
+    set testDir to (item 2 of argv) & "/"
+    set implementation's pendingVolumeID to ""
+    set controllerJSON to current application's NSString's stringWithString:"{\"running\":true,\"pid\":123}"
+    set volumeJSON to current application's NSString's stringWithString:"{\"available\":true,\"pid\":123,\"session\":\"test-session\",\"value\":null,\"display_estimate\":8,\"message\":\"Estimated\"}"
+    controllerJSON's writeToFile:(testDir & "status.json") atomically:true encoding:4 |error|:(missing value)
+    volumeJSON's writeToFile:(testDir & "volume-status.json") atomically:true encoding:4 |error|:(missing value)
+    implementation's refreshVolume()
+    my assertThat((theSlider's integerValue() as integer) is 8, "Estimated slider level")
+    my assertThat((implementation's volumeValueLabel's stringValue() as text) contains "≈8", "Mark estimated level")
+    theSlider's setIntegerValue:37
     implementation's volumeChanged_(theSlider)
     set requestData to current application's NSData's dataWithContentsOfFile:((item 2 of argv) & "/volume-request.json")
     my assertThat(requestData is not missing value, "Slider should still submit its target")
