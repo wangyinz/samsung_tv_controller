@@ -33,9 +33,8 @@ on run argv
     set fakeStatusItem's button to current application's NSStatusBarButton's alloc()'s initWithFrame:{{0, 0}, {30, 24}}
     set implementation's statusItem to fakeStatusItem
     set implementation's appDir to (item 2 of argv) & "/"
-    set pairingFixture to current application's NSData's data()
     set pairingPath to (item 2 of argv) & "/IP-Remote.command"
-    my assertThat((pairingFixture's writeToFile:pairingPath atomically:true) as boolean, "Could not create the pairing helper fixture")
+    do shell script "/usr/bin/touch " & quoted form of pairingPath
     implementation's buildStatusMenu()
     my assertThat(fakeStatusItem's attachedMenu is missing value, "An attached menu would intercept button actions")
     set previousMask to fakeStatusItem's button's sendActionOn:20 as integer
