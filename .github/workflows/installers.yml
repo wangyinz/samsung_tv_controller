@@ -1,0 +1,147 @@
+name: Build installers
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+
+      - name: Prepare dependencies and Inno Setup
+        run: |
+          python -m venv .build-dependencies
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .build-dependencies\Scripts\python.exe -m pip install samsungtvws==3.0.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $compiler = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+              choco install innosetup --yes --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+              throw "Inno Setup compiler not found at $compiler"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "INNO_SETUP_COMPILER=$compiler"
+
+      - name: Check Windows controller and tray
+        env:
+          PYTHONPATH: QN990F_Windows_Controller
+        run: |
+          & .build-dependencies\Scripts\python.exe -B -m unittest discover -s QN990F_Windows_Controller/tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $scripts = Get-ChildItem QN990F_Windows_Controller -File -Filter "*.ps1"
+          foreach ($script in $scripts) {
+              $parseErrors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$parseErrors)
+              if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+          }
+          & powershell.exe -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File QN990F_Windows_Controller/tests/Test-StatusTray.ps1 -RequireWpf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & powershell.exe -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File QN990F_Windows_Controller/Configure-QN990FController.ps1 -SmokeTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build installer
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          python packaging/windows/build.py --python-root "$env:pythonLocation" --dependencies .build-dependencies/Lib/site-packages --output dist/QN990F-Windows-Setup.exe --iscc "$env:INNO_SETUP_COMPILER"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $filename = "QN990F-Windows-Setup.exe"
+          $hash = (Get-FileHash -LiteralPath "dist/$filename" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "dist/$filename.sha256" -Value "$hash  $filename" -Encoding Ascii
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QN990F-Windows-x64
+          path: |
+            dist/QN990F-Windows-Setup.exe
+            dist/QN990F-Windows-Setup.exe.sha256
+          if-no-files-found: error
+
+  macos:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check macOS installer and menu
+        shell: bash
+        run: |
+          bash -n QN990F_macOS_Controller/Install-QN990FController.sh
+          bash -n packaging/macos/build.sh
+          python3 -B -m unittest discover -s QN990F_macOS_Controller/tests -p test_configure_settings.py
+          menu_test_dir="$(mktemp -d "${RUNNER_TEMP}/qn990f-menu.XXXXXX")"
+          osacompile -o "$menu_test_dir/StatusMenu.scpt" QN990F_macOS_Controller/StatusMenu.applescript
+          osascript QN990F_macOS_Controller/tests/Test-StatusMenu.applescript "$menu_test_dir/StatusMenu.scpt" "$menu_test_dir"
+          osascript -l JavaScript QN990F_macOS_Controller/ConfigureUI.js --smoke
+
+      - name: Build and validate disk image
+        shell: bash
+        run: |
+          /bin/bash packaging/macos/build.sh
+          hdiutil verify dist/QN990F-macOS-Setup.dmg
+          cd dist
+          shasum -a 256 QN990F-macOS-Setup.dmg > QN990F-macOS-Setup.dmg.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QN990F-macOS
+          path: |
+            dist/QN990F-macOS-Setup.dmg
+            dist/QN990F-macOS-Setup.dmg.sha256
+          if-no-files-found: error
+
+  release:
+    name: Attach installers to tagged release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: QN990F-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Publish installers and checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          assets=(
+            release-assets/QN990F-Windows-Setup.exe
+            release-assets/QN990F-Windows-Setup.exe.sha256
+            release-assets/QN990F-macOS-Setup.dmg
+            release-assets/QN990F-macOS-Setup.dmg.sha256
+          )
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi

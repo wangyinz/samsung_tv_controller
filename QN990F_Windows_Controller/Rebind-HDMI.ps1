@@ -1,4 +1,4 @@
-param([switch]$NoPause)
+param([switch]$NoPause, [switch]$Library, [switch]$Graphical)
 
 $ErrorActionPreference = "Stop"
 $AppDir = Join-Path $env:LOCALAPPDATA "QN990FController"
@@ -180,11 +180,13 @@ function Stop-ControllerGracefully($Processes) {
     throw "The controller did not stop within 55 seconds. The binding was not changed."
 }
 
-function Start-Controller {
+function Start-Controller([switch]$ResumePictureOff) {
     if (-not (Test-Path -LiteralPath $VenvPythonW)) {
         throw "The installed Python runtime is missing; the controller could not restart."
     }
-    $Started = Start-Process -FilePath $VenvPythonW -ArgumentList ('"{0}" --suppress-startup-idle' -f $ControllerPath) `
+    $Arguments = '"{0}" --suppress-startup-idle' -f $ControllerPath
+    if ($ResumePictureOff) { $Arguments += ' --resume-picture-off' }
+    $Started = Start-Process -FilePath $VenvPythonW -ArgumentList $Arguments `
         -WorkingDirectory $AppDir -WindowStyle Hidden -PassThru
     if (-not $Started) { throw "The controller could not restart." }
     try {
@@ -208,6 +210,52 @@ function Start-Controller {
     }
 }
 
+function Select-HdmiTarget($Targets, $CurrentBinding) {
+    Add-Type -AssemblyName PresentationFramework
+    $Window = [Windows.Window]::new()
+    $Window.Title = "Bind TV HDMI display"
+    $Window.Width = 650
+    $Window.SizeToContent = "Height"
+    $Window.WindowStartupLocation = "CenterScreen"
+    $Window.ResizeMode = "NoResize"
+    $Panel = [Windows.Controls.StackPanel]::new()
+    $Panel.Margin = [Windows.Thickness]::new(20)
+    $Window.Content = $Panel
+    $Label = [Windows.Controls.TextBlock]::new()
+    $Label.Text = "Select the HDMI display connected to the configured TV."
+    $Label.Margin = [Windows.Thickness]::new(0,0,0,10)
+    [void]$Panel.Children.Add($Label)
+    $List = [Windows.Controls.ListBox]::new()
+    $List.MaxHeight = 280
+    foreach ($Target in $Targets) {
+        $Row = [Windows.Controls.ListBoxItem]::new()
+        $Suffix = if (Test-SameTarget $CurrentBinding $Target) { " (current)" } else { "" }
+        $Row.Content = "$($Target.name) [EDID $($Target.manufacturer):$($Target.product)]$Suffix"
+        $Row.ToolTip = $Target.path
+        [void]$List.Items.Add($Row)
+    }
+    [void]$Panel.Children.Add($List)
+    $Buttons = [Windows.Controls.StackPanel]::new()
+    $Buttons.Orientation = "Horizontal"
+    $Buttons.HorizontalAlignment = "Right"
+    $Buttons.Margin = [Windows.Thickness]::new(0,15,0,0)
+    [void]$Panel.Children.Add($Buttons)
+    $Cancel = [Windows.Controls.Button]::new()
+    $Cancel.Content = "Cancel"
+    $Cancel.MinWidth = 90
+    $Cancel.IsCancel = $true
+    [void]$Buttons.Children.Add($Cancel)
+    $Bind = [Windows.Controls.Button]::new()
+    $Bind.Content = "Bind HDMI Display"
+    $Bind.Margin = [Windows.Thickness]::new(8,0,0,0)
+    $Bind.Padding = [Windows.Thickness]::new(10,5,10,5)
+    $Bind.IsEnabled = $false
+    $List.Add_SelectionChanged({ $Bind.IsEnabled = $List.SelectedIndex -ge 0 })
+    $Bind.Add_Click({ $Window.DialogResult = $true })
+    [void]$Buttons.Children.Add($Bind)
+    if ($Window.ShowDialog()) { return $Targets[$List.SelectedIndex] }
+}
+
 function Invoke-Rebind {
     if ((-not (Test-Path -LiteralPath $ConfigPath)) -or
         (-not (Test-Path -LiteralPath $ControllerPath)) -or
@@ -223,26 +271,31 @@ function Invoke-Rebind {
     finally { $OriginalHash.Dispose() }
     $Config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
     $Targets = @(Get-HdmiTargets)
-    Write-Host "Currently connected HDMI displays:"
-    for ($Index = 0; $Index -lt $Targets.Count; $Index++) {
-        $Target = $Targets[$Index]
-        $Suffix = if (Test-SameTarget $Config.hdmi_target $Target) { " (current binding)" } else { "" }
-        Write-Host "  $($Index + 1). $($Target.name) [EDID $($Target.manufacturer):$($Target.product)]"
-        Write-Host "     $($Target.path)$Suffix"
-    }
-    $ChoiceText = Read-Host "Enter the number of the HDMI display attached to the configured TV (Enter cancels)"
-    if ([string]::IsNullOrWhiteSpace($ChoiceText)) { Write-Host "Cancelled. No changes made."; return }
-    $Choice = 0
-    if ((-not [int]::TryParse($ChoiceText.Trim(), [ref]$Choice)) -or
-        $Choice -lt 1 -or $Choice -gt $Targets.Count) {
-        throw "Invalid display selection. No changes made."
-    }
-    $Selected = $Targets[$Choice - 1]
-    Write-Host "Selected: $($Selected.name) [EDID $($Selected.manufacturer):$($Selected.product)]"
-    Write-Host "          $($Selected.path)"
-    if ((Read-Host "Confirm this HDMI display is the configured TV: type YES") -cne "YES") {
-        Write-Host "Cancelled. No changes made."
-        return
+    if ($Graphical) {
+        $Selected = Select-HdmiTarget $Targets $Config.hdmi_target
+        if (-not $Selected) { return }
+    } else {
+        Write-Host "Currently connected HDMI displays:"
+        for ($Index = 0; $Index -lt $Targets.Count; $Index++) {
+            $Target = $Targets[$Index]
+            $Suffix = if (Test-SameTarget $Config.hdmi_target $Target) { " (current binding)" } else { "" }
+            Write-Host "  $($Index + 1). $($Target.name) [EDID $($Target.manufacturer):$($Target.product)]"
+            Write-Host "     $($Target.path)$Suffix"
+        }
+        $ChoiceText = Read-Host "Enter the number of the HDMI display attached to the configured TV (Enter cancels)"
+        if ([string]::IsNullOrWhiteSpace($ChoiceText)) { Write-Host "Cancelled. No changes made."; return }
+        $Choice = 0
+        if ((-not [int]::TryParse($ChoiceText.Trim(), [ref]$Choice)) -or
+            $Choice -lt 1 -or $Choice -gt $Targets.Count) {
+            throw "Invalid display selection. No changes made."
+        }
+        $Selected = $Targets[$Choice - 1]
+        Write-Host "Selected: $($Selected.name) [EDID $($Selected.manufacturer):$($Selected.product)]"
+        Write-Host "          $($Selected.path)"
+        if ((Read-Host "Confirm this HDMI display is the configured TV: type YES") -cne "YES") {
+            Write-Host "Cancelled. No changes made."
+            return
+        }
     }
     $FreshTargets = @(Get-HdmiTargets)
     if (@($FreshTargets | Where-Object { Test-SameTarget $_ $Selected }).Count -ne 1) {
@@ -250,7 +303,11 @@ function Invoke-Rebind {
     }
     $Selected = @($FreshTargets | Where-Object { Test-SameTarget $_ $Selected })[0]
     if (Test-SameTarget $Config.hdmi_target $Selected) {
-        Write-Host "This HDMI display is already bound. No settings or processes were changed."
+        if ($Graphical) {
+            [void][Windows.MessageBox]::Show("This HDMI display is already bound.", "Bind TV HDMI display")
+        } else {
+            Write-Host "This HDMI display is already bound. No settings or processes were changed."
+        }
         return
     }
 
@@ -292,18 +349,22 @@ function Invoke-Rebind {
             $KeepBackup = $true
             if ($WasRunning) { Start-Controller }
             $KeepBackup = $false
-            Write-Host "HDMI TV binding updated." -ForegroundColor Green
+            if ($Graphical) {
+                [void][Windows.MessageBox]::Show("HDMI TV binding updated.", "Bind TV HDMI display")
+            } else {
+                Write-Host "HDMI TV binding updated." -ForegroundColor Green
+            }
         } catch {
             $Failure = $_
             if ($Replaced -and @(Get-ControllerProcesses).Count -eq 0) {
                 $RestorePath = Join-Path $AppDir ("config.rebind-" + [Guid]::NewGuid().ToString("N") + ".tmp")
                 try {
                     [IO.File]::WriteAllBytes($RestorePath, $OriginalBytes)
-                    [IO.File]::Replace($RestorePath, $ConfigPath, $null)
+                    [IO.File]::Replace($RestorePath, $ConfigPath, "$RestorePath.discard")
                     $KeepBackup = $false
                     if ($WasRunning) { Start-Controller }
                 } finally {
-                    Remove-Item -LiteralPath $RestorePath -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $RestorePath,"$RestorePath.discard" -Force -ErrorAction SilentlyContinue
                 }
             } elseif (-not $Replaced -and $WasRunning -and @(Get-ControllerProcesses).Count -eq 0) {
                 Start-Controller
@@ -324,6 +385,8 @@ function Invoke-Rebind {
     }
 }
 
+if ($Library) { return }
+
 $RebindMutex = New-Object System.Threading.Mutex($false, "Local\SamsungTVPictureControllerHdmiRebind")
 $OwnRebindMutex = $false
 $ExitCode = 0
@@ -335,11 +398,16 @@ try {
     }
     Invoke-Rebind
 } catch {
-    Write-Warning $_.Exception.Message
+    if ($Graphical) {
+        Add-Type -AssemblyName PresentationFramework
+        [void][Windows.MessageBox]::Show($_.Exception.Message, "Bind TV HDMI display", "OK", "Error")
+    } else {
+        Write-Warning $_.Exception.Message
+    }
     $ExitCode = 1
 } finally {
     if ($OwnRebindMutex) { $RebindMutex.ReleaseMutex() }
     $RebindMutex.Dispose()
-    if (-not $NoPause) { [void](Read-Host "Press Enter to close") }
+    if (-not $NoPause -and -not $Graphical) { [void](Read-Host "Press Enter to close") }
 }
 exit $ExitCode

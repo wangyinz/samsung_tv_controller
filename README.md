@@ -101,7 +101,7 @@ settings. Reports for additional models are welcome.
 | Background startup | Per-user LaunchAgent | Per-user Startup shortcut |
 | Status UI | Menu-bar item (`TV`, `TV!`, `TV×`) | TV icon with `!` attention / `×` stopped badges |
 | Exact TV-volume slider | IP Remote or SmartThings | IP Remote or SmartThings |
-| Elevated privileges | Not required | Not required for the controller; the installer may use `winget` to install a missing user-scoped Python runtime |
+| Elevated privileges | Not required | Not required by the graphical installer |
 
 The macOS controller uses IOHID matching only for the standard scroll-wheel,
 Volume Up, and Volume Down usages; macOS may require Input Monitoring
@@ -177,12 +177,34 @@ the other computer's otherwise separate CLI authorization.
 
 ## Installation
 
-Extract the **whole** distribution. Keep the platform folder alongside
-`controller/` (the shared TV connection code) and `HubDeck/` (the only
-MasterHUB plugin). Run the platform installer below. An existing enabled
-plugin is updated in place. New users who want MasterHUB controls can
-[install the plugin once](HubDeck/SamsungTV/README.md). No pairing, address
-or credentials are entered in HubDeck.
+Download the graphical installer from the latest successful [GitHub Actions
+workflow](https://github.com/wangyinz/samsung_tv_controller/actions/workflows/installers.yml)
+run or the [GitHub Releases](https://github.com/wangyinz/samsung_tv_controller/releases)
+page. Builds run on pushes to `main`, pull requests, and manual dispatch. Get
+the installers from the run's **Artifacts** section. Releases tagged `v*`
+publish the same installers.
+
+The Windows graphical installer includes its Python runtime. The macOS DMG
+contains a graphical installer app. Both install per user, preserve existing
+settings and TV pairing, and provide graphical settings tools after setup.
+First-time SmartThings setup still needs an internet connection.
+
+The Windows installer is currently unsigned, so Windows may show SmartScreen.
+The macOS app is ad hoc signed and not notarized. If Gatekeeper blocks it,
+Control-click the app, choose **Open**, and confirm.
+
+### Build from source
+
+Source installers remain available for development and recovery. Extract the
+whole distribution and keep the platform folder alongside `controller/` and
+`HubDeck/`.
+
+- Windows: run [`INSTALL-ME.cmd`](QN990F_Windows_Controller/INSTALL-ME.cmd).
+- macOS: run [`INSTALL.command`](QN990F_macOS_Controller/INSTALL.command).
+
+See the [Windows guide](QN990F_Windows_Controller/README.txt) and
+[macOS guide](QN990F_macOS_Controller/README.txt) for setup and graphical
+configuration. MasterHUB users can [install the plugin once](HubDeck/SamsungTV/README.md).
 
 [IP Remote](controller/README.md) is an optional controller transport.
 To enable it, right-click **TV → TV controls and pairing… → Pair**. The running
@@ -194,15 +216,18 @@ to switch between paired and unpaired operation.
 
 ### macOS
 
-1. Open [`QN990F_macOS_Controller`](QN990F_macOS_Controller/).
-2. Double-click [`INSTALL.command`](QN990F_macOS_Controller/INSTALL.command).
-3. Choose Direct LAN or SmartThings cloud and follow the prompts.
-   With the TV connected by HDMI, select its local display identity when prompted.
+1. Download `QN990F-macOS-Setup.dmg` from the Actions workflow or Releases linked above.
+2. Open the DMG and launch the graphical installer app.
+3. Choose Direct LAN or SmartThings cloud and select the local HDMI display
+   connected to the TV.
 4. Approve the two-second `Picture Off` and restore test when you are ready to
    interrupt the TV picture, then confirm what you observed.
 
-If Gatekeeper blocks the downloaded script, Control-click `INSTALL.command`,
-choose **Open**, and confirm once more. Homebrew, Xcode Command Line Tools,
+The first installation needs internet access to obtain the required Python
+packages. Existing settings and TV pairing are preserved during upgrades.
+
+If Gatekeeper blocks the downloaded app, Control-click it, choose **Open**,
+and confirm once more. Homebrew, Xcode Command Line Tools,
 and `sudo` are not required. Add the installed controller Python runtime to
 **System Settings → Privacy & Security → Input Monitoring** if macOS denies
 direct HID access. Without that access, Picture Off and keyboard/button wake
@@ -216,18 +241,18 @@ configuration, file locations, and manual commands.
 
 ### Windows
 
-1. Open [`QN990F_Windows_Controller`](QN990F_Windows_Controller/).
-2. Double-click [`INSTALL-ME.cmd`](QN990F_Windows_Controller/INSTALL-ME.cmd).
-3. Choose Direct LAN or SmartThings cloud. In cloud mode, the installer
-   installs the pinned official npm CLI with a verified signed Node.js runtime.
-4. Choose whether to install integrated volume-key control.
-   Select the local HDMI display that corresponds to the configured TV.
+1. Download `QN990F-Windows-Setup.exe` from the Actions workflow or Releases linked above.
+2. Run the graphical setup wizard.
+3. Choose Direct LAN or SmartThings cloud. In cloud mode, setup installs the
+   pinned official npm CLI with a verified signed Node.js runtime.
+4. Choose whether to install integrated volume-key control and select the local
+   HDMI display connected to the TV.
 5. Approve the two-second `Picture Off` and restore test, then confirm what you
    observed.
 
-The installer uses an existing Python 3.9 or later when available. Otherwise,
-it can install Python 3.12 for the current user through `winget`, then creates an
-isolated virtual environment and a per-user Startup shortcut.
+Setup installs a private Python runtime and registers the controller under
+**Settings → Apps → Installed apps**. Open controller settings from the
+notification-area icon or the Samsung TV Picture Controller Start menu folder.
 
 See the [Windows guide](QN990F_Windows_Controller/README.txt) for detailed
 setup, upgrades, configuration, and manual commands.
@@ -235,7 +260,7 @@ setup, upgrades, configuration, and manual commands.
 Existing installations need to run the updated installer with the TV connected
 by HDMI to establish this binding. Copying only the updated controller without
 binding the display deliberately disables TV commands. A different TV, adapter,
-or Windows display identity may require rebinding with Configure.
+or Windows display identity may require **Rebind HDMI TV** from the tray menu.
 
 Some repository filenames, application-data paths, service labels, and OAuth
 profile names retain the original `QN990F` identifier. They are preserved to
@@ -587,12 +612,13 @@ the picture is acceptable.
 - macOS: double-click the installed
   `~/Library/Application Support/QN990FController/Uninstall.command`, or use the
   copy in [`QN990F_macOS_Controller`](QN990F_macOS_Controller/Uninstall.command).
-- Windows: use the controller's **Uninstall** shortcut in the Start menu, or run
-  [`Uninstall-QN990FController.ps1`](QN990F_Windows_Controller/Uninstall-QN990FController.ps1).
+- Windows: choose **Uninstall** for **Samsung TV Picture Controller** under
+  **Settings → Apps → Installed apps**. For a source installation, use the
+  controller's **Uninstall** shortcut in the Start menu.
 
-Uninstallation stops background startup and removes the controller's local
-configuration, LAN pairing token, private runtime, status, and logs. It does not
-change the TV or revoke its Device Connection Manager entry. On both platforms,
+Uninstallation stops background startup. The registered Windows uninstaller
+preserves the local configuration and pairing for reinstall. The macOS and
+Windows source removal scripts remove the local controller data. On both platforms,
 it also leaves the SmartThings CLI's shared OAuth profile unchanged.
 
 ## Development and tests

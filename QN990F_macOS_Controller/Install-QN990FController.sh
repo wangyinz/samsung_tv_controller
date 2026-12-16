@@ -20,6 +20,16 @@ SMARTTHINGS_VERSION="2.1.2"
 SMARTTHINGS_PROFILE="local.qn990f.picture-controller"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TEMP_DIR=""
+BACKUP_DIR=""
+SETUP_LOCK=""
+COMMITTED=false
+STOPPED=false
+GUI=false
+case "${1:-}" in
+  --gui) GUI=true ;;
+  "") ;;
+  *) echo "Usage: $0 [--gui]" >&2; exit 1 ;;
+esac
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "This installer is for macOS only."
@@ -27,7 +37,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 step() {
-  printf "\n\033[36m==> %s\033[0m\n" "$1"
+  printf '\n==> %s\n' "$1"
 }
 
 cleanup() {
@@ -36,13 +46,153 @@ cleanup() {
   fi
 }
 
-trap cleanup EXIT
+finish() {
+  local status=$?
+  trap - EXIT
+  cleanup
+  if [[ -n "$BACKUP_DIR" ]]; then
+    if ! "$COMMITTED" && "$STOPPED"; then
+      stop_agent
+      if ! restore_install; then
+        echo "Could not restore all the previous installation files. Backup: $BACKUP_DIR" >&2
+        if [[ -n "$SETUP_LOCK" ]]; then rmdir "$SETUP_LOCK" 2>/dev/null || true; fi
+        exit 1
+      fi
+    fi
+    rm -rf -- "$BACKUP_DIR"
+  fi
+  if [[ -n "$SETUP_LOCK" ]]; then rmdir "$SETUP_LOCK" 2>/dev/null || true; fi
+  exit "$status"
+}
+
+trap finish EXIT
+
+ask() {
+  local variable="$1" prompt="$2" default="${3:-}" answer
+  if ! "$GUI"; then
+    read -r -p "$prompt " answer
+  else
+    if ! answer="$(/usr/bin/osascript - "$prompt" "$default" <<'APPLESCRIPT'
+on run argv
+  activate
+  set reply to display dialog (item 1 of argv) default answer (item 2 of argv) ¬
+    with title "Samsung TV Picture Controller Setup" buttons {"Cancel", "Continue"} ¬
+    default button "Continue" cancel button "Cancel"
+  return text returned of reply
+end run
+APPLESCRIPT
+)"; then
+      exit 3
+    fi
+  fi
+  printf -v "$variable" '%s' "$answer"
+}
+
+confirm() {
+  local variable="$1" prompt="$2" answer
+  if ! "$GUI"; then
+    read -r -p "$prompt [y/N]: " answer
+  else
+    if ! /usr/bin/osascript - "$prompt" <<'APPLESCRIPT' >/dev/null
+on run argv
+  activate
+  display dialog (item 1 of argv) with title "Samsung TV Picture Controller Setup" ¬
+    buttons {"Cancel", "Continue"} default button "Continue" cancel button "Cancel" with icon caution
+end run
+APPLESCRIPT
+    then
+      exit 3
+    fi
+    answer=y
+  fi
+  printf -v "$variable" '%s' "$answer"
+}
+
+choose() {
+  local variable="$1" prompt="$2" answer
+  shift 2
+  if ! "$GUI"; then
+    read -r -p "$prompt " answer
+  else
+    if ! answer="$(/usr/bin/osascript - "$prompt" "$@" <<'APPLESCRIPT'
+on run argv
+  activate
+  set choices to items 2 thru -1 of argv
+  set picked to choose from list choices with prompt (item 1 of argv) ¬
+    with title "Samsung TV Picture Controller Setup" OK button name "Continue" default items {item 1 of choices}
+  if picked is false then error number -128
+  return item 1 of picked
+end run
+APPLESCRIPT
+)"; then
+      exit 3
+    fi
+    answer="${answer%%.*}"
+  fi
+  printf -v "$variable" '%s' "$answer"
+}
+
+# Back up the specific files owned by setup. User credentials and unrelated
+# state live outside this list and are left in place.
+MANAGED_FILES=(
+  QN990FController.py volume_readback.py teams_audio.py hubdeck_media.py
+  samsung_ip_remote.py remote_service.py ip_remote_cli.py IP-Remote.command
+  hubdeck_native.py Configure.command ConfigureUI.js configure_settings.py
+  Reauthorize.command RepairInputMonitoring.command BindAudioOutput.command
+  Rebind-HDMI.command Rebind-HDMI.py Uninstall.command README.txt config.json
+  "Samsung TV Picture Controller Status.app"
+)
+backup_install() {
+  local file
+  BACKUP_DIR="$(mktemp -d "$APP_DIR/setup-backup.XXXXXX")"
+  mkdir "$BACKUP_DIR/files"
+  for file in "${MANAGED_FILES[@]}"; do
+    if [[ -e "$APP_DIR/$file" ]]; then cp -pRP "$APP_DIR/$file" "$BACKUP_DIR/files/$file"; fi
+  done
+  if [[ -e "$PLIST" ]]; then cp -p "$PLIST" "$BACKUP_DIR/controller.plist"; fi
+  if [[ -e "$MENU_PLIST" ]]; then cp -p "$MENU_PLIST" "$BACKUP_DIR/menu.plist"; fi
+  if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+    touch "$BACKUP_DIR/controller-loaded"
+  fi
+  if launchctl print "gui/$(id -u)/$MENU_LABEL" >/dev/null 2>&1; then
+    touch "$BACKUP_DIR/menu-loaded"
+  fi
+  touch "$BACKUP_DIR/ready"
+}
+
+restore_install() {
+  local file
+  [[ -e "$BACKUP_DIR/ready" ]] || return 0
+  for file in "${MANAGED_FILES[@]}"; do
+    rm -rf -- "$APP_DIR/$file" || return 1
+    if [[ -e "$BACKUP_DIR/files/$file" ]]; then
+      mv -- "$BACKUP_DIR/files/$file" "$APP_DIR/$file" || return 1
+    fi
+  done
+  if [[ -e "$BACKUP_DIR/runtime-moved" ]]; then
+    rm -rf -- "$VENV_DIR" || return 1
+    if [[ -e "$BACKUP_DIR/venv" ]]; then mv -- "$BACKUP_DIR/venv" "$VENV_DIR" || return 1; fi
+  fi
+  rm -f "$PLIST" "$MENU_PLIST" || return 1
+  if [[ -e "$BACKUP_DIR/controller.plist" ]]; then
+    mv "$BACKUP_DIR/controller.plist" "$PLIST" || return 1
+    if [[ -e "$BACKUP_DIR/controller-loaded" ]]; then
+      /bin/launchctl bootstrap "gui/$(id -u)" "$PLIST" || return 1
+    fi
+  fi
+  if [[ -e "$BACKUP_DIR/menu.plist" ]]; then
+    mv "$BACKUP_DIR/menu.plist" "$MENU_PLIST" || return 1
+    if [[ -e "$BACKUP_DIR/menu-loaded" ]]; then
+      /bin/launchctl bootstrap "gui/$(id -u)" "$MENU_PLIST" || return 1
+    fi
+  fi
+  return 0
+}
+
 
 stop_agent() {
   launchctl bootout "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 || true
   launchctl bootout "gui/$(id -u)" "$MENU_PLIST" >/dev/null 2>&1 || true
-  pkill -f "$CONTROLLER" >/dev/null 2>&1 || true
-  sleep 0.2
 }
 
 run_smartthings() {
@@ -104,7 +254,7 @@ install_smartthings_cli() {
   TEMP_DIR="$(mktemp -d "$APP_DIR/smartthings-install.XXXXXX")"
   archive="$TEMP_DIR/$asset"
   echo "Downloading pinned SmartThings CLI $SMARTTHINGS_VERSION..."
-  curl -fL --retry 3 -o "$archive" \
+  curl -fL --retry 3 --connect-timeout 15 --max-time 180 -o "$archive" \
     "https://github.com/SmartThingsCommunity/smartthings-cli/releases/download/%40smartthings/cli%40${SMARTTHINGS_VERSION}/${asset}"
   actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
   if [[ "$actual" != "$checksum" ]]; then
@@ -134,12 +284,28 @@ if [[ ! -f "$SCRIPT_DIR/QN990FController.py" || ! -f "$SCRIPT_DIR/volume_readbac
   exit 1
 fi
 
-read -r -p "Choose connection [1]: " CONNECTION_CHOICE
+UPGRADE=false
+REUSE_PYTHON=false
+if "$GUI" && [[ -x "$PYTHON" ]] &&
+    "$PYTHON" -E -s -B -c 'import samsungtvws, websocket' >/dev/null 2>&1; then
+  REUSE_PYTHON=true
+fi
+if "$GUI" && [[ -f "$CONFIG" ]] && "$REUSE_PYTHON"; then
+  CONTROL_METHOD="$(plutil -extract control_method raw -o - "$CONFIG" 2>/dev/null || true)"
+  if [[ "$CONTROL_METHOD" == lan || "$CONTROL_METHOD" == smartthings ]]; then
+    choose UPDATE_MODE "Choose how to set up the controller" \
+      "1. Update and keep current settings" "2. Change connection or choose another TV"
+    [[ "$UPDATE_MODE" != 1 ]] || UPGRADE=true
+  fi
+fi
+if ! "$UPGRADE"; then
+choose CONNECTION_CHOICE "Choose how to connect to your TV" \
+  "1. Direct LAN" "2. SmartThings cloud"
 CONNECTION_CHOICE="${CONNECTION_CHOICE:-1}"
 case "$CONNECTION_CHOICE" in
   1|lan|LAN)
     CONTROL_METHOD="lan"
-    read -r -p "Enter the Samsung TV LAN IP address (example: 192.168.1.50): " TV_IP
+    ask TV_IP "Enter the Samsung TV LAN IP address."
     TV_IP="${TV_IP//[[:space:]]/}"
     if [[ -z "$TV_IP" ]]; then
       echo "TV IP address cannot be empty."
@@ -170,7 +336,13 @@ if [[ "$ENABLE_VOLUME_DEFAULT" == "true" ]]; then
 else
   VOLUME_DEFAULT_LABEL="N"
 fi
-read -r -p "Enable integrated system/TV volume-key control? [$VOLUME_DEFAULT_LABEL]: " ENABLE_VOLUME_CHOICE
+if "$GUI"; then
+  choose VOLUME_MODE "Choose the volume-key behavior" \
+    "1. Control system and TV volume" "2. Keep system volume control"
+  if [[ "$VOLUME_MODE" == 1 ]]; then ENABLE_VOLUME_CHOICE=Y; else ENABLE_VOLUME_CHOICE=N; fi
+else
+  ask ENABLE_VOLUME_CHOICE "Enable integrated system/TV volume-key control? [$VOLUME_DEFAULT_LABEL]:"
+fi
 case "$ENABLE_VOLUME_CHOICE" in
   "") ENABLE_VOLUME="$ENABLE_VOLUME_DEFAULT" ;;
   [Yy]*) ENABLE_VOLUME="true" ;;
@@ -195,19 +367,32 @@ if [[ "$CONTROL_METHOD" == "smartthings" ]]; then
   fi
 fi
 
-read -r -p "Idle minutes before automatic Picture Off [10; enter 0 to disable]: " IDLE
+ask IDLE "Idle minutes before Picture Off. Enter 0 to disable automatic Picture Off." 10
 IDLE="${IDLE:-10}"
 if ! [[ "$IDLE" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
   echo "Idle minutes must be a number >= 0."
   exit 1
 fi
 
-HOTKEY="Ctrl+Cmd+P"
+HOTKEY="$(plutil -extract hotkey raw -o - "$CONFIG" 2>/dev/null || true)"
+HOTKEY="${HOTKEY:-Ctrl+Cmd+P}"
+fi
 
 mkdir -p "$APP_DIR" "$HOME/Library/LaunchAgents"
+if ! mkdir "$APP_DIR/setup.lock" 2>/dev/null; then
+  echo "Another setup is running. Close it before starting setup again." >&2
+  exit 1
+fi
+SETUP_LOCK="$APP_DIR/setup.lock"
+backup_install
+if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 &&
+    [[ "$(plutil -extract state raw -o - "$APP_DIR/status.json" 2>/dev/null || true)" == picture_off ]]; then
+  echo "Wake the TV using the existing controller before replacing it."
+  exit 1
+fi
 stop_agent
+STOPPED=true
 rm -f "$PLIST" "$MENU_PLIST"
-rm -f "$APP_DIR/launchd.out.log" "$APP_DIR/launchd.err.log"
 
 step "Copying controller files"
 cp "$SCRIPT_DIR/QN990FController.py" "$CONTROLLER"
@@ -221,7 +406,7 @@ fi
 if [[ -f "$SCRIPT_DIR/../HubDeck/native_turns.py" ]]; then
   cp "$SCRIPT_DIR/../HubDeck/native_turns.py" "$APP_DIR/hubdeck_native.py"
 fi
-cp "$SCRIPT_DIR/Configure.command" "$APP_DIR/Configure.command"
+cp "$SCRIPT_DIR/"{Configure.command,ConfigureUI.js,configure_settings.py} "$APP_DIR/"
 cp "$SCRIPT_DIR/Reauthorize.command" "$APP_DIR/Reauthorize.command"
 cp "$SCRIPT_DIR/RepairInputMonitoring.command" "$APP_DIR/RepairInputMonitoring.command"
 cp "$SCRIPT_DIR/BindAudioOutput.command" "$APP_DIR/BindAudioOutput.command"
@@ -245,12 +430,13 @@ STATUS_INFO="$STATUS_APP/Contents/Info.plist"
   /usr/bin/plutil -insert LSUIElement -bool true "$STATUS_INFO"
 /usr/bin/codesign --force --sign - "$STATUS_APP" >/dev/null
 
+if ! "$REUSE_PYTHON"; then
 step "Installing an isolated Python runtime"
 mkdir -p "$UV_DIR"
 
 if [[ ! -x "$UV" ]]; then
   echo "Downloading pinned uv $UV_VERSION from Astral's official installer..."
-  curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | \
+  curl -LsSf --connect-timeout 15 --max-time 120 "https://astral.sh/uv/${UV_VERSION}/install.sh" | \
     env UV_UNMANAGED_INSTALL="$UV_DIR" sh
 fi
 
@@ -258,11 +444,16 @@ export UV_PYTHON_INSTALL_DIR="$APP_DIR/python"
 export UV_CACHE_DIR="$APP_DIR/cache"
 export UV_NO_MODIFY_PATH=1
 export UV_MANAGED_PYTHON=1
+export UV_HTTP_TIMEOUT=45
+export UV_HTTP_RETRIES=2
 
-rm -rf "$VENV_DIR"
+if [[ -e "$VENV_DIR" ]]; then mv "$VENV_DIR" "$BACKUP_DIR/venv"; fi
+touch "$BACKUP_DIR/runtime-moved"
 "$UV" venv --python 3.12 "$VENV_DIR"
 "$UV" pip install --python "$PYTHON" "samsungtvws==3.0.5"
+fi
 
+if ! "$UPGRADE"; then
 SMARTTHINGS_DEVICE_ID=""
 SMARTTHINGS_DEVICE_LABEL=""
 
@@ -322,22 +513,21 @@ PY
 
   echo
   echo "SmartThings TVs:"
-  "$PYTHON" - "$FILTERED_JSON" <<'PY'
+  TV_OPTIONS="$("$PYTHON" - "$FILTERED_JSON" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
     devices = json.load(f)
 for index, device in enumerate(devices, 1):
-    label = device.get("label") or device.get("name") or "Samsung TV"
-    model = device.get("ocf", {}).get("modelNumber") or "model unknown"
-    print(f"  {index}. {label} ({model}) [{device.get('deviceId', '')}]")
+    label = " ".join(str(device.get("label") or device.get("name") or "Samsung TV").split())
+    model = " ".join(str(device.get("ocf", {}).get("modelNumber") or "model unknown").split())
+    print(f"{index}. {label} ({model})")
 PY
-
-  if [[ "$DEVICE_COUNT" == "1" ]]; then
-    read -r -p "Confirm this is the TV to control [1]: " DEVICE_CHOICE
-    DEVICE_CHOICE="${DEVICE_CHOICE:-1}"
-  else
-    read -r -p "Choose the TV to control: " DEVICE_CHOICE
-  fi
+)"
+  printf '%s\n' "$TV_OPTIONS"
+  TV_LIST=()
+  while IFS= read -r option; do TV_LIST+=("$option"); done <<< "$TV_OPTIONS"
+  choose DEVICE_CHOICE "Choose the SmartThings TV to control" "${TV_LIST[@]}"
+  if [[ "$DEVICE_COUNT" == "1" ]]; then DEVICE_CHOICE="${DEVICE_CHOICE:-1}"; fi
   if ! [[ "$DEVICE_CHOICE" =~ ^[0-9]+$ ]] || \
      (( DEVICE_CHOICE < 1 || DEVICE_CHOICE > DEVICE_COUNT )); then
     echo "Invalid TV selection."
@@ -368,7 +558,7 @@ TV_AUDIO_OUTPUT_UID=""
 if [[ "$ENABLE_VOLUME" == "true" ]]; then
   step "Binding integrated volume control"
   echo "Select the Samsung TV being configured as the current macOS sound output."
-  read -r -p "Is that exact TV selected now? [y/N]: " AUDIO_READY
+  confirm AUDIO_READY "Select the Samsung TV as the output in System Settings → Sound, then continue."
   if ! [[ "$AUDIO_READY" =~ ^[Yy]$ ]]; then
     echo "Volume control requires binding the TV's Core Audio output."
     exit 2
@@ -391,7 +581,7 @@ if [[ "$ENABLE_VOLUME" == "true" ]]; then
     echo "The selected output is not a fixed-volume TV audio endpoint."
     exit 2
   fi
-  read -r -p "Bind volume control exclusively to this output? [y/N]: " AUDIO_CONFIRM
+  confirm AUDIO_CONFIRM "Bind TV volume control to $AUDIO_OUTPUT_NAME ($AUDIO_OUTPUT_MANUFACTURER)?"
   if ! [[ "$AUDIO_CONFIRM" =~ ^[Yy]$ ]]; then
     echo "Volume output binding was not confirmed."
     exit 2
@@ -406,17 +596,21 @@ if [[ "$HDMI_COUNT" == "0" ]]; then
   echo "No uniquely identifiable Samsung HDMI TV is connected. Remote control will remain disabled."
   exit 2
 fi
-"$PYTHON" - "$HDMI_DISPLAYS_JSON" <<'PY'
+HDMI_OPTIONS="$("$PYTHON" - "$HDMI_DISPLAYS_JSON" <<'PY'
 import json,sys
 for number, item in enumerate(json.loads(sys.argv[1]), 1):
-    print(f"  {number}. Samsung HDMI display product={item['product']} serial={item['serial']} EDID={item['edid_sha256'][:12]}")
+    print(f"{number}. Samsung HDMI display product={item['product']} serial={item['serial']} EDID={item['edid_sha256'][:12]}")
 PY
-if [[ "$HDMI_COUNT" == "1" ]]; then
-  read -r -p "Bind this exact TV to the controller? [y/N]: " HDMI_CONFIRM
+)"
+printf '%s\n' "$HDMI_OPTIONS"
+if [[ "$HDMI_COUNT" == "1" && "$GUI" == false ]]; then
+  confirm HDMI_CONFIRM "Bind this exact TV to the controller?"
   if ! [[ "$HDMI_CONFIRM" =~ ^[Yy]$ ]]; then exit 2; fi
   HDMI_CHOICE=1
 else
-  read -r -p "Which HDMI display is the TV selected above? " HDMI_CHOICE
+  HDMI_LIST=()
+  while IFS= read -r option; do HDMI_LIST+=("$option"); done <<< "$HDMI_OPTIONS"
+  choose HDMI_CHOICE "Choose the HDMI display corresponding to the TV" "${HDMI_LIST[@]}"
   if ! [[ "$HDMI_CHOICE" =~ ^[0-9]+$ ]] || \
      (( HDMI_CHOICE < 1 || HDMI_CHOICE > HDMI_COUNT )); then
     echo "Invalid HDMI display selection."
@@ -498,10 +692,20 @@ step "Checking the global shortcut"
 
 step "Checking direct HID input access"
 if ! "$PYTHON" "$CONTROLLER" --check-volume-keys; then
-  echo "Open System Settings -> Privacy & Security -> Input Monitoring."
-  echo "Add and enable: $PYTHON"
-  echo "Then rerun INSTALL.command."
-  exit 2
+  if "$GUI"; then
+    /usr/bin/open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent" || true
+    confirm RETRY_HID "In Input Monitoring, add and enable this runtime, then continue:
+
+$PYTHON
+
+Use Command–Shift–G in the file chooser to enter its path. The menu-bar app can also help repair this permission after setup."
+    "$PYTHON" "$CONTROLLER" --check-volume-keys ||
+      echo "Input Monitoring access will be checked again when the controller starts."
+  else
+    echo "Open System Settings -> Privacy & Security -> Input Monitoring."
+    echo "Add and enable: $PYTHON"
+    exit 2
+  fi
 fi
 
 step "Checking macOS idle-input API"
@@ -520,7 +724,7 @@ fi
 
 step "Testing Picture Off + wake"
 echo "The TV should go black for about 2 seconds and then return."
-read -r -p "Run this Picture Off test now? [y/N]: " TEST_READY
+confirm TEST_READY "Test Picture Off and wake? The TV should go black for about two seconds and then return."
 if ! [[ "$TEST_READY" =~ ^[Yy]$ ]]; then
   echo "No TV command was sent. Automatic startup will NOT be enabled."
   exit 2
@@ -529,128 +733,79 @@ if ! "$PYTHON" "$CONTROLLER" --test; then
   echo "The command sequence failed. Automatic startup will NOT be enabled."
   exit 2
 fi
-read -r -p "Did the TV actually go black and then come back? [y/N]: " ANSWER
+confirm ANSWER "Continue only if the TV went black and then came back."
 if ! [[ "$ANSWER" =~ ^[Yy]$ ]]; then
   echo
   if [[ "$CONTROL_METHOD" == "smartthings" ]]; then
     echo "The SmartThings OCF Picture Off command was not executed by the TV."
-    echo "No background startup was enabled. Check the TV's internet connection and rerun INSTALL.command."
+    echo "Check the TV's internet connection and try setup again."
   else
     echo "KEY_PICTURE_OFF or KEY_RETURN may be ignored by this firmware."
   fi
-  echo "The files are installed, but automatic startup will NOT be enabled."
-  echo "You can retest later with:"
-  printf '  "%s" "%s" --test\n' "$PYTHON" "$CONTROLLER"
   exit 2
 fi
 
-if [[ -f "$SCRIPT_DIR/../HubDeck/install_plugin.py" ]]; then
-  "$PYTHON" -E -s -B "$SCRIPT_DIR/../HubDeck/install_plugin.py" --upgrade-existing ||
-    echo "HubDeck plugin update failed. Run Install-TV-Plugin.command after setup." >&2
 fi
 
 step "Installing the per-user LaunchAgent"
-cat > "$PLIST" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>$LABEL</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>$PYTHON</string>
-        <string>$CONTROLLER</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>ProcessType</key>
-    <string>Interactive</string>
-    <key>StandardOutPath</key>
-    <string>/dev/null</string>
-    <key>StandardErrorPath</key>
-    <string>/dev/null</string>
-</dict>
-</plist>
-PLIST
+"$PYTHON" - "$PLIST" "$LABEL" "$PYTHON" "$CONTROLLER" \
+  "$MENU_PLIST" "$MENU_LABEL" "$STATUS_APP/Contents/MacOS/applet" <<'PY'
+import plistlib
+import sys
 
-cat > "$MENU_PLIST" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>$MENU_LABEL</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>$STATUS_APP/Contents/MacOS/applet</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>ProcessType</key>
-    <string>Interactive</string>
-    <key>StandardOutPath</key>
-    <string>/dev/null</string>
-    <key>StandardErrorPath</key>
-    <string>/dev/null</string>
-</dict>
-</plist>
-PLIST
+controller_plist, controller_label, python, controller, menu_plist, menu_label, menu = sys.argv[1:]
+for path, label, args in (
+    (controller_plist, controller_label, [python, controller]),
+    (menu_plist, menu_label, [menu]),
+):
+    with open(path, "wb") as handle:
+        plistlib.dump(
+            {"Label": label, "ProgramArguments": args, "RunAtLoad": True,
+             "ProcessType": "Interactive", "StandardOutPath": "/dev/null",
+             "StandardErrorPath": "/dev/null"},
+            handle,
+        )
+PY
 
 plutil -lint "$PLIST" >/dev/null
 plutil -lint "$MENU_PLIST" >/dev/null
+STARTED_AT="$(date +%s)"
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 launchctl bootstrap "gui/$(id -u)" "$MENU_PLIST"
-launchctl kickstart -k "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
-launchctl kickstart -k "gui/$(id -u)/$MENU_LABEL" >/dev/null 2>&1 || true
-sleep 1
 
 step "Verifying background startup"
-if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
-  echo "LaunchAgent is loaded."
-else
-  echo "Warning: LaunchAgent did not appear loaded."
-  printf 'Check with: launchctl print "gui/%s/%s"\n' "$(id -u)" "$LABEL"
-fi
-if launchctl print "gui/$(id -u)/$MENU_LABEL" >/dev/null 2>&1; then
-  echo "Menu-bar status app is loaded."
-else
-  echo "Warning: menu-bar status app did not appear loaded."
+"$PYTHON" - "$APP_DIR/status.json" "$STARTED_AT" <<'PY'
+import json
+import os
+import sys
+import time
+
+path, started = sys.argv[1:]
+deadline = time.monotonic() + 15
+while time.monotonic() < deadline:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            state = json.load(handle)
+        if state["running"] and state["timestamp"] >= int(started):
+            os.kill(state["pid"], 0)
+            break
+    except (ValueError, OSError, KeyError, TypeError):
+        pass
+    time.sleep(0.25)
+else:
+    sys.exit("The controller did not start. Review controller.log before retrying.")
+PY
+MENU_STATE="$(launchctl print "gui/$(id -u)/$MENU_LABEL")"
+if [[ "$MENU_STATE" != *"state = running"* ]]; then
+  echo "The menu-bar application did not start." >&2
+  exit 1
 fi
 
-echo
-printf "\033[32mInstalled.\033[0m\n"
-echo "  Hotkey:          Control + Command + P"
-if [[ "$ENABLE_IDLE" == "true" ]]; then
-  echo "  Automatic blank: after $IDLE minute(s) of keyboard/mouse inactivity"
-else
-  echo "  Automatic blank: disabled"
-fi
-echo "  Wake:            key, mouse button, or wheel"
-if [[ "$ENABLE_VOLUME" == "true" ]]; then
-  echo "  Volume control:  bound to $AUDIO_OUTPUT_NAME"
-else
-  echo "  Volume control:  disabled"
-fi
-if [[ "$CONTROL_METHOD" == "smartthings" ]]; then
-  echo "  Connection:      SmartThings cloud ($SMARTTHINGS_DEVICE_LABEL)"
-else
-  echo "  Connection:      direct LAN ($TV_IP)"
-fi
-echo "  Files/logs:      $APP_DIR"
-echo
-echo "Recommended:"
-if [[ "$CONTROL_METHOD" == "lan" ]]; then
-  echo "  1. Reserve the TV's IP in your router/DHCP settings."
-  echo "  2. Set macOS's own display-off timeout longer than this controller's timeout."
-else
-  echo "  1. Keep the TV signed in and online in SmartThings."
-  echo "  2. Use Control + Command + P for the same Picture Off key as the phone remote."
+COMMITTED=true
+if [[ -f "$SCRIPT_DIR/../HubDeck/install_plugin.py" ]]; then
+  "$PYTHON" -E -s -B "$SCRIPT_DIR/../HubDeck/install_plugin.py" --upgrade-existing --reload-mac ||
+    echo "The controller is installed. HubDeck's plugin could not be refreshed." >&2
 fi
 echo
-echo "To reconfigure later, double-click:"
-echo "  $APP_DIR/Configure.command"
-if [[ "$CONTROL_METHOD" == "smartthings" ]]; then
-  echo "To renew SmartThings sign-in without sending a TV command, double-click:"
-  echo "  $APP_DIR/Reauthorize.command"
-fi
+echo "Installation finished."
+echo "Open Settings from the Samsung TV Picture Controller menu-bar icon."

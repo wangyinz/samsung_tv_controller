@@ -596,15 +596,15 @@ try {
         }
     }
 
-    function Start-ControllerHelper([string]$ScriptPath) {
+    function Start-ControllerHelper([string]$ScriptPath, [switch]$Graphical, [string[]]$ScriptArguments = @()) {
         if (-not (Test-Path -LiteralPath $ScriptPath)) {
             throw "The installed helper is missing: $ScriptPath"
         }
-        Start-Process powershell.exe -ArgumentList @(
-            "-NoProfile",
-            "-ExecutionPolicy", "Bypass",
-            "-File", "`"$ScriptPath`""
-        ) -WorkingDirectory $AppDir
+        $Arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass")
+        if ($Graphical) { $Arguments += @("-STA", "-WindowStyle", "Hidden") }
+        $Arguments += @("-File", "`"$ScriptPath`"")
+        $Arguments += $ScriptArguments
+        Start-Process powershell.exe -ArgumentList $Arguments -WorkingDirectory $AppDir
     }
 
     function Stop-Controller {
@@ -632,12 +632,12 @@ try {
 
     $ConfigureItem.Add_Click({
         Hide-Flyout $true
-        try { Start-ControllerHelper $ConfigurePath }
+        try { Start-ControllerHelper $ConfigurePath -Graphical }
         catch { Show-TrayError $_.Exception.Message }
     })
     $RebindHdmiItem.Add_Click({
         Hide-Flyout $true
-        try { Start-ControllerHelper $RebindHdmiPath }
+        try { Start-ControllerHelper $RebindHdmiPath -Graphical -ScriptArguments @("-Graphical") }
         catch { Show-TrayError $_.Exception.Message }
     })
     $IPRemoteItem.Add_Click({

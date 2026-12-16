@@ -60,6 +60,7 @@ on buildStatusMenu()
     volumeNotice's setEnabled:false
     statusMenu's addItem:volumeNotice
     my addFullMenuItem(current application's NSMenuItem's separatorItem())
+    my addFullMenuItem(my actionItem("Settings…", "openSettings:"))
     my addFullMenuItem(my actionItem("Repair Input Monitoring…", "repairInputMonitoring:"))
     my addFullMenuItem(my actionItem("Bind Current TV Audio Output…", "bindAudioOutput:"))
     my addFullMenuItem(my actionItem("Rebind HDMI TV…", "rebindHDMITV:"))
@@ -275,16 +276,20 @@ on idle
     return 3
 end idle
 
+on openSettings_(sender)
+    do shell script "/usr/bin/osascript -l JavaScript " & quoted form of (appDir & "ConfigureUI.js") & " >/dev/null 2>&1 &"
+end openSettings_
+
 on repairInputMonitoring_(sender)
     do shell script "/usr/bin/open " & quoted form of (appDir & "RepairInputMonitoring.command")
 end repairInputMonitoring_
 
 on bindAudioOutput_(sender)
-    do shell script "/usr/bin/open " & quoted form of (appDir & "BindAudioOutput.command")
+    my openSettings_(sender)
 end bindAudioOutput_
 
 on rebindHDMITV_(sender)
-    do shell script "/usr/bin/open " & quoted form of (appDir & "Rebind-HDMI.command")
+    my openSettings_(sender)
 end rebindHDMITV_
 
 on openIPRemote_(sender)

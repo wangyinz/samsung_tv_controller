@@ -1,6 +1,17 @@
 Samsung TV Picture Controller for macOS
 =======================================
 
+INSTALLATION
+------------
+Download the graphical macOS DMG from the latest successful GitHub Actions
+run (push to main, pull request, or manual dispatch) or a GitHub release tagged
+v*. Open the DMG and launch the graphical installer app. Settings are available
+from the menu-bar status item. The installer is not notarized, so macOS may
+require Control-click → Open to approve it.
+
+For source installation or recovery, run INSTALL.command from the complete
+repository distribution, with controller/ and HubDeck/ beside this folder.
+
 Features
 --------
 Makes a compatible Samsung TV behave more like a conventional computer display on macOS:

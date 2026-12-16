@@ -1,6 +1,17 @@
 Samsung TV Picture Controller for Windows
 =========================================
 
+INSTALLATION
+------------
+Download the graphical Windows installer from the latest successful GitHub
+Actions run (push to main, pull request, or manual dispatch) or a GitHub release
+tagged v*. The installer includes its Python runtime and opens a graphical
+setup wizard. Settings are available from the Start menu and controller tray.
+The installer is not code signed, so Windows may show SmartScreen.
+
+For source installation or recovery, run INSTALL-ME.cmd from the complete
+repository distribution, with controller/ and HubDeck/ beside this folder.
+
 PURPOSE
 -------
 Makes a compatible Samsung TV behave more like a PC monitor on Windows:

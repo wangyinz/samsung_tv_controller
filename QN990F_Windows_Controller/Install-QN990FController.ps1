@@ -4,7 +4,10 @@ param(
     [string]$Hotkey = "",
     [ValidateSet("", "lan", "smartthings")]
     [string]$ControlMethod = "",
-    [Nullable[bool]]$EnableVolumeControl = $null
+    [Nullable[bool]]$EnableVolumeControl = $null,
+    [switch]$Graphical,
+    [switch]$RegisteredUninstaller,
+    [switch]$PreserveExisting
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,6 +57,95 @@ $LegacySmartThingsCliPath = Join-Path $AppDir "smartthings.exe"
 function Write-Step([string]$Text) {
     Write-Host ""
     Write-Host "==> $Text" -ForegroundColor Cyan
+}
+
+if ($Graphical) {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+}
+
+function Read-SetupValue {
+    param([string]$Title, [string]$Prompt, [string]$Default = "", [string[]]$Choices = @())
+    if (-not $Graphical) { return (Read-Host $Prompt) }
+
+    $Dialog = New-Object System.Windows.Forms.Form
+    try {
+        $Dialog.Text = "$Title - Samsung TV Picture Controller"
+        $Dialog.ClientSize = New-Object System.Drawing.Size(640, 138)
+        $Dialog.FormBorderStyle = "FixedDialog"
+        $Dialog.StartPosition = "CenterScreen"
+        $Dialog.TopMost = $true
+        $Dialog.MaximizeBox = $false
+        $Dialog.MinimizeBox = $false
+        $Label = New-Object System.Windows.Forms.Label
+        $Label.SetBounds(16, 16, 608, 40)
+        $Label.Text = $Prompt
+        $Dialog.Controls.Add($Label)
+
+        if ($Choices.Count -gt 0) {
+            $Field = New-Object System.Windows.Forms.ComboBox
+            $Field.DropDownStyle = "DropDownList"
+            $Field.DropDownWidth = 960
+            $Field.Items.AddRange($Choices)
+            if ($Default -match '^[1-9][0-9]*$' -and [int]$Default -le $Choices.Count) {
+                $Field.SelectedIndex = [int]$Default - 1
+            }
+        } else {
+            $Field = New-Object System.Windows.Forms.TextBox
+            $Field.Text = $Default
+        }
+        $Field.SetBounds(16, 58, 608, 26)
+        $Dialog.Controls.Add($Field)
+
+        $Cancel = New-Object System.Windows.Forms.Button
+        $Cancel.Text = "Cancel"
+        $Cancel.DialogResult = "Cancel"
+        $Cancel.SetBounds(536, 98, 88, 26)
+        $Dialog.Controls.Add($Cancel)
+        $Dialog.CancelButton = $Cancel
+
+        $Continue = New-Object System.Windows.Forms.Button
+        $Continue.Text = "Continue"
+        $Continue.SetBounds(440, 98, 88, 26)
+        $Continue.Add_Click({
+            if ($Choices.Count -gt 0 -and $Field.SelectedIndex -lt 0) {
+                [void][System.Windows.Forms.MessageBox]::Show($Dialog, "Choose an item.", $Title)
+                return
+            }
+            $Dialog.DialogResult = "OK"
+        }.GetNewClosure())
+        $Dialog.Controls.Add($Continue)
+        $Dialog.AcceptButton = $Continue
+        $Dialog.ActiveControl = $Field
+
+        if ($Dialog.ShowDialog() -ne "OK") {
+            throw [System.OperationCanceledException]::new("Setup was canceled.")
+        }
+        if ($Choices.Count -gt 0) { return [string]($Field.SelectedIndex + 1) }
+        return $Field.Text
+    } finally {
+        $Dialog.Dispose()
+    }
+}
+
+function Confirm-SetupChoice([string]$Prompt, [bool]$DefaultYes = $false) {
+    if (-not $Graphical) {
+        $Answer = Read-Host $Prompt
+        if ([string]::IsNullOrWhiteSpace($Answer)) { return $DefaultYes }
+        return $Answer -match '^[Yy]'
+    }
+    $DefaultButton = if ($DefaultYes) { "Button1" } else { "Button2" }
+    return [System.Windows.Forms.MessageBox]::Show(
+        $Prompt, "Samsung TV Picture Controller", "YesNo", "Question", $DefaultButton, "DefaultDesktopOnly"
+    ) -eq "Yes"
+}
+
+function Show-SetupInstruction([string]$Prompt) {
+    if ($Graphical) {
+        [void][System.Windows.Forms.MessageBox]::Show(
+            $Prompt, "Samsung TV Picture Controller", "OK", "Information", "Button1", "DefaultDesktopOnly"
+        )
+    }
 }
 
 function Stop-ExistingController {
@@ -259,6 +351,31 @@ if ($HasExistingConfig) {
         throw "The existing config.json is invalid and was not changed. Fix or remove '$ConfigPath', then rerun the installer. $($_.Exception.Message)"
     }
 }
+if ($PreserveExisting) {
+    if (-not $IsUpgrade -or $ExistingConfig.control_method -notin @("lan", "smartthings") -or
+        [string]::IsNullOrWhiteSpace([string]$ExistingConfig.hotkey) -or
+        -not $ExistingConfig.hdmi_target -or
+        ($ExistingConfig.control_method -eq "lan" -and [string]::IsNullOrWhiteSpace([string]$ExistingConfig.tv_ip)) -or
+        ($ExistingConfig.control_method -eq "smartthings" -and
+            [string]::IsNullOrWhiteSpace([string]$ExistingConfig.smartthings_device_id))) {
+        throw "A configured installation and its bound HDMI display are required for unattended repair."
+    }
+    if ($PSBoundParameters.ContainsKey("ControlMethod") -or $PSBoundParameters.ContainsKey("TvIp") -or
+        $PSBoundParameters.ContainsKey("IdleMinutes") -or $PSBoundParameters.ContainsKey("Hotkey") -or
+        $PSBoundParameters.ContainsKey("EnableVolumeControl")) {
+        throw "Unattended repair requires the existing connection and settings."
+    }
+    if (-not ($ExistingConfig.PSObject.Properties.Name -contains "idle_minutes") -or
+        [double]$ExistingConfig.idle_minutes -lt 0) {
+        throw "Unattended repair requires a valid saved idle timeout."
+    }
+    $EnableVolumeControl = if ($ExistingConfig.PSObject.Properties.Name -contains "enable_volume_control") {
+        [bool]$ExistingConfig.enable_volume_control
+    } else {
+        $true
+    }
+}
+
 $HadExistingToken = Test-Path $TokenPath
 $ExistingTokenBytes = if ($HadExistingToken) {
     [IO.File]::ReadAllBytes($TokenPath)
@@ -267,13 +384,21 @@ $ExistingTokenBytes = if ($HadExistingToken) {
 }
 
 if (-not $ControlMethod) {
-    if ($ExistingConfig -and ($ExistingConfig.PSObject.Properties.Name -contains "control_method")) {
+    if ($Graphical) {
+        $ConnectionDefault = if ($ExistingConfig.control_method -eq "smartthings") { "2" } else { "1" }
+        $ConnectionChoice = Read-SetupValue "Connection" "Choose how the controller connects to the TV." $ConnectionDefault @(
+            "Direct LAN WebSocket", "SmartThings cloud"
+        )
+        $ControlMethod = if ($ConnectionChoice -eq "2") { "smartthings" } else { "lan" }
+    } elseif ($ExistingConfig -and ($ExistingConfig.PSObject.Properties.Name -contains "control_method")) {
         $ControlMethod = [string]$ExistingConfig.control_method
     } else {
         Write-Host "Control connection:"
         Write-Host "  1. Direct LAN WebSocket"
         Write-Host "  2. SmartThings cloud"
-        $ConnectionChoice = Read-Host "Choose connection [1]"
+        $ConnectionChoice = Read-SetupValue "Connection" "Choose how the controller connects to the TV." "1" @(
+            "Direct LAN WebSocket", "SmartThings cloud"
+        )
         $ControlMethod = if ($ConnectionChoice -eq "2") { "smartthings" } else { "lan" }
     }
 }
@@ -422,7 +547,7 @@ if ($ControlMethod -eq "lan") {
         $TvIp = [string]$ExistingConfig.tv_ip
     }
     if ([string]::IsNullOrWhiteSpace($TvIp)) {
-        $TvIp = Read-Host "Enter the Samsung TV LAN IP address (example: 192.168.1.50)"
+        $TvIp = Read-SetupValue "Television address" "Enter the Samsung TV LAN IP address (example: 192.168.1.50)."
     }
     if ([string]::IsNullOrWhiteSpace($TvIp)) {
         throw "TV IP address cannot be empty."
@@ -446,7 +571,7 @@ if ((-not $IdleWasChanged) -and $ExistingConfig -and
     }
 }
 if ($IdleMinutes -lt 0) {
-    $RawIdle = Read-Host "Idle minutes before automatic Picture Off [10; enter 0 to disable]"
+    $RawIdle = Read-SetupValue "Automatic Picture Off" "Minutes of inactivity before Picture Off. Enter 0 to disable." "10"
     if ([string]::IsNullOrWhiteSpace($RawIdle)) {
         $IdleMinutes = 10
     } else {
@@ -466,11 +591,19 @@ if ((-not $PSBoundParameters.ContainsKey("Hotkey")) -and $ExistingConfig -and
 if ([string]::IsNullOrWhiteSpace($Hotkey)) {
     $Hotkey = "Ctrl+Alt+P"
 }
+if ($Graphical -and -not $ExistingConfig -and -not $PSBoundParameters.ContainsKey("Hotkey")) {
+    $Hotkey = Read-SetupValue "Picture Off shortcut" "Enter the keyboard shortcut for Picture Off." $Hotkey
+}
 $Hotkey = $Hotkey.Trim()
 $VolumeDefault = $true
 if ($ExistingConfig -and
     ($ExistingConfig.PSObject.Properties.Name -contains "enable_volume_control")) {
     $VolumeDefault = [bool]$ExistingConfig.enable_volume_control
+}
+if ($null -eq $EnableVolumeControl -and $Graphical) {
+    $EnableVolumeControl = if ($ExistingConfig) { $VolumeDefault } else {
+        Confirm-SetupChoice "Enable integrated system and TV volume-key control?" $VolumeDefault
+    }
 }
 if ($null -eq $EnableVolumeControl) {
     $VolumeDefaultText = if ($VolumeDefault) { "Y" } else { "N" }
@@ -486,8 +619,10 @@ if ($null -eq $EnableVolumeControl) {
     }
 }
 $EnableVolumeControl = [bool]$EnableVolumeControl
-$NeedsPairing = $ControlMethod -eq "smartthings" -or (-not $IsUpgrade) -or
+$NeedsPairing = -not $PreserveExisting -and (
+    $ControlMethod -eq "smartthings" -or (-not $IsUpgrade) -or
     (-not $HadExistingToken) -or $TvIpChanged -or $ControlMethodChanged
+)
 
 function Restore-PreviousInstallation {
     if ($ExistingConfig) {
@@ -529,7 +664,7 @@ function Restore-PreviousInstallation {
 
     if ($IsUpgrade -and (Test-Path $ControllerPath) -and (Test-Path $VenvPythonW)) {
         Remove-Item $StatusPath -Force -ErrorAction SilentlyContinue
-        Start-Process -FilePath $VenvPythonW -ArgumentList "`"$ControllerPath`"" -WorkingDirectory $AppDir
+        Start-Process -FilePath $VenvPythonW -ArgumentList $ControllerArguments -WorkingDirectory $AppDir
     }
 }
 
@@ -541,45 +676,72 @@ Write-Host "Key, mouse button, or wheel input after blanking -> wake"
 
 New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
 
-$Python = Find-Python
-if (-not $Python) {
-    Install-PythonWithWinget
-    $Python = Find-Python
-}
-if (-not $Python) {
-    throw "Python was installed but could not be located. Close this PowerShell window, open a new one, and rerun the installer."
-}
-Write-Host "Using Python: $($Python.Description)"
-
-Write-Step "Creating an isolated Python environment"
+$BundledRuntimeDir = Join-Path $PSScriptRoot "runtime"
+$UseBundledRuntime = Test-Path -LiteralPath $BundledRuntimeDir -PathType Container
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 $VenvPythonW = Join-Path $VenvDir "Scripts\pythonw.exe"
-$VenvIsUsable = (Test-Path $VenvPython) -and (Test-Path $VenvPythonW) -and
-    (Test-PythonInvocation -Exe $VenvPython)
-if (-not $VenvIsUsable) {
-    if (Test-Path $VenvDir) {
-        Stop-ExistingController
-        Remove-Item -LiteralPath $VenvDir -Recurse -Force
+$PackagePython = $VenvPython
+if ($UseBundledRuntime) {
+    Write-Step "Checking bundled Python runtime"
+    $PackagePython = Join-Path $BundledRuntimeDir "Scripts\python.exe"
+    $BundledPythonW = Join-Path $BundledRuntimeDir "Scripts\pythonw.exe"
+    if (-not (Test-Path -LiteralPath $PackagePython -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $BundledPythonW -PathType Leaf) -or
+        -not (Test-PythonInvocation -Exe $PackagePython)) {
+        throw "The bundled Python runtime is missing files or cannot run."
     }
-    $VenvArgs = @($Python.PrefixArgs) + @("-m", "venv", $VenvDir)
-    & $Python.Exe @VenvArgs
-    if ($LASTEXITCODE -ne 0) { throw "Failed to create Python virtual environment." }
+    & $PackagePython -E -s -B -c "import samsungtvws, websocket"
+    if ($LASTEXITCODE -ne 0) { throw "The bundled Python runtime is missing controller dependencies." }
+} elseif ((Test-Path -LiteralPath (Join-Path $VenvDir "bundled-runtime") -PathType Leaf) -and
+          (Test-Path -LiteralPath $VenvPythonW -PathType Leaf) -and
+          (Test-PythonInvocation -Exe $VenvPython)) {
+    Write-Step "Using the installed bundled Python runtime"
+} else {
+    $Python = Find-Python
+    if (-not $Python) {
+        Install-PythonWithWinget
+        $Python = Find-Python
+    }
+    if (-not $Python) {
+        throw "Python was installed but could not be located. Close this PowerShell window, open a new one, and rerun the installer."
+    }
+    Write-Host "Using Python: $($Python.Description)"
+
+    Write-Step "Creating an isolated Python environment"
+    $VenvIsUsable = (Test-Path $VenvPython) -and (Test-Path $VenvPythonW) -and
+        (Test-PythonInvocation -Exe $VenvPython)
+    if (-not $VenvIsUsable) {
+        if (Test-Path $VenvDir) {
+            Stop-ExistingController
+            Remove-Item -LiteralPath $VenvDir -Recurse -Force
+        }
+        $VenvArgs = @($Python.PrefixArgs) + @("-m", "venv", $VenvDir)
+        & $Python.Exe @VenvArgs
+        if ($LASTEXITCODE -ne 0) { throw "Failed to create Python virtual environment." }
+    }
+
+    Write-Step "Installing samsungtvws 3.0.5"
+    & $VenvPython -m pip install --disable-pip-version-check --upgrade pip
+    if ($LASTEXITCODE -ne 0) { throw "Failed to update pip inside the virtual environment." }
+
+    & $VenvPython -m pip install --disable-pip-version-check "samsungtvws==3.0.5"
+    if ($LASTEXITCODE -ne 0) { throw "Failed to install samsungtvws." }
 }
-
-Write-Step "Installing samsungtvws 3.0.5"
-& $VenvPython -m pip install --disable-pip-version-check --upgrade pip
-if ($LASTEXITCODE -ne 0) { throw "Failed to update pip inside the virtual environment." }
-
-& $VenvPython -m pip install --disable-pip-version-check "samsungtvws==3.0.5"
-if ($LASTEXITCODE -ne 0) { throw "Failed to install samsungtvws." }
 
 $SmartThingsCli = ""
 $SmartThingsCliScript = ""
 $SmartThingsDeviceId = ""
 if ($ControlMethod -eq "smartthings") {
     Write-Step "Installing the official SmartThings CLI"
-    Stop-ExistingController
-    Install-PrivateSmartThingsCli
+    if ($PreserveExisting) {
+        if (-not (Test-Path -LiteralPath $NodeExePath -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $SmartThingsCliScriptPath -PathType Leaf)) {
+            throw "The existing SmartThings runtime is missing. Run interactive setup to repair it."
+        }
+    } else {
+        if (-not $UseBundledRuntime) { Stop-ExistingController }
+        Install-PrivateSmartThingsCli
+    }
     $SmartThingsCli = $NodeExePath
     $SmartThingsCliScript = $SmartThingsCliScriptPath
 
@@ -590,6 +752,7 @@ if ($ControlMethod -eq "smartthings") {
     if ([string]::IsNullOrWhiteSpace($SmartThingsDeviceId)) {
         Write-Step "Signing in to SmartThings and selecting a TV"
         Write-Host "Your browser may open for Samsung account sign-in and device authorization."
+        Show-SetupInstruction "Continue to sign in to your Samsung account. Your browser may open to authorize SmartThings."
         $env:SMARTTHINGS_TOKEN = $null
         $DeviceArguments = "`"$SmartThingsCliScript`" devices --json --profile `"$SmartThingsProfile`" --token `"`" --language NONE"
         $DevicesResult = Invoke-SmartThingsCliProcess -Path $SmartThingsCli `
@@ -635,7 +798,11 @@ if ($ControlMethod -eq "smartthings") {
             $Label = if ($Device.label) { $Device.label } else { $Device.name }
             Write-Host "  $($Index + 1). $Label [$($Device.deviceId)]"
         }
-        $ChoiceText = Read-Host "Choose the TV [1]"
+        $DeviceChoices = @($CompatibleTvs | ForEach-Object {
+            $Label = if ($_.label) { $_.label } else { $_.name }
+            "$Label [$($_.deviceId)]"
+        })
+        $ChoiceText = Read-SetupValue "SmartThings television" "Choose the TV to control." "1" $DeviceChoices
         if ([string]::IsNullOrWhiteSpace($ChoiceText)) { $ChoiceText = "1" }
         $Choice = 0
         if ((-not [int]::TryParse($ChoiceText, [ref]$Choice)) -or
@@ -647,7 +814,7 @@ if ($ControlMethod -eq "smartthings") {
 }
 
 Write-Step "Checking the controller package"
-& $VenvPython $SourceControllerPath --self-test
+& $PackagePython -B $SourceControllerPath --self-test
 if ($LASTEXITCODE -ne 0) {
     throw "The controller self-test failed. The installed controller and configuration were not replaced."
 }
@@ -663,8 +830,12 @@ $InstalledFileNames = @(
     "Uninstall-QN990FController.ps1",
     "README.txt"
 )
-$NativeHubDeckSource = Join-Path (Split-Path -Parent $PSScriptRoot) "HubDeck\native_turns.py"
-$HubDeckSource = Split-Path -Parent $NativeHubDeckSource
+$SourceParent = Split-Path -Parent $PSScriptRoot
+$HubDeckSource = Join-Path $PSScriptRoot "HubDeck"
+if (-not (Test-Path -LiteralPath $HubDeckSource -PathType Container)) {
+    $HubDeckSource = Join-Path $SourceParent "HubDeck"
+}
+$NativeHubDeckSource = Join-Path $HubDeckSource "native_turns.py"
 $HubDeckScrollDir = Join-Path $AppDir "hubdeck-scroll"
 $HubDeckScrollFiles = @("Reverse-Horizontal-Scroll.cmd", "reverse_horizontal_scroll.py", "configure.py")
 $HasHubDeckScroll = @($HubDeckScrollFiles | Where-Object {
@@ -673,7 +844,10 @@ $HasHubDeckScroll = @($HubDeckScrollFiles | Where-Object {
 if ($HasHubDeckScroll) {
     $InstalledFileNames += @($HubDeckScrollFiles | ForEach-Object { Join-Path "hubdeck-scroll" $_ })
 }
-$IPRemoteSource = Join-Path (Split-Path -Parent $PSScriptRoot) "controller"
+$IPRemoteSource = Join-Path $PSScriptRoot "controller"
+if (-not (Test-Path -LiteralPath $IPRemoteSource -PathType Container)) {
+    $IPRemoteSource = Join-Path $SourceParent "controller"
+}
 $IPRemoteFiles = @()
 if (Test-Path -LiteralPath (Join-Path $IPRemoteSource "samsung_ip_remote.py") -PathType Leaf) {
     $IPRemoteFiles = @("samsung_ip_remote.py", "remote_service.py", "ip_remote_cli.py", "IP-Remote.cmd")
@@ -690,6 +864,24 @@ $HadStartupShortcut = $IsUpgrade -and (Test-Path $StartupShortcut)
 $HadStartMenu = $IsUpgrade -and (Test-Path $StartMenuDir)
 $HadInstallState = $IsUpgrade -and (Test-Path $InstallStatePath)
 $CandidateProcess = $null
+$PreviousVenvDir = Join-Path $BackupDir "previous-runtime"
+$StagedVenvDir = Join-Path $BackupDir "staged-runtime"
+$RuntimeInstalled = $false
+$KeepBackup = $false
+$ResumePictureOff = $false
+if ($IsUpgrade -and (Test-Path -LiteralPath $StatusPath) -and (Test-Path -LiteralPath $PidPath)) {
+    try {
+        $PriorStatus = Get-Content -LiteralPath $StatusPath -Raw | ConvertFrom-Json
+        $PriorProcessId = [int](Get-Content -LiteralPath $PidPath)
+        $PriorProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $PriorProcessId"
+        $ResumePictureOff = $PriorStatus.running -and $PriorStatus.hdmi_connected -and
+            $PriorStatus.state -eq "picture_off" -and $PriorStatus.pid -eq $PriorProcessId -and
+            $PriorProcess.Name -in @("python.exe", "pythonw.exe") -and
+            ([string]$PriorProcess.CommandLine).IndexOf($ControllerPath, [StringComparison]::OrdinalIgnoreCase) -ge 0
+    } catch {}
+}
+$ControllerArguments = "`"$ControllerPath`" --suppress-startup-idle"
+if ($ResumePictureOff) { $ControllerArguments += " --resume-picture-off" }
 
 try {
     New-Item -ItemType Directory -Path $BackupDir | Out-Null
@@ -712,10 +904,38 @@ try {
         Copy-Item -LiteralPath $InstallStatePath -Destination $BackupInstallState
     }
 
+    if ($UseBundledRuntime) {
+        Write-Step "Staging bundled Python runtime"
+        Copy-Item -LiteralPath $BundledRuntimeDir -Destination $StagedVenvDir -Recurse
+        New-Item -ItemType File -Path (Join-Path $StagedVenvDir "bundled-runtime") -Force | Out-Null
+    }
+
+    if ($UseBundledRuntime -and (Test-Path -LiteralPath $VenvDir)) {
+        while (@(Get-CimInstance Win32_Process | Where-Object {
+            $_.ExecutablePath -like "$VenvDir\*" -and
+            $_.CommandLine -match '(^|[\s"\\/])plugin\.py(?:"|\s|$)'
+        }).Count -gt 0) {
+            if (-not $Graphical -or -not (Confirm-SetupChoice "HubDeck is using the previous Python runtime. Exit HubDeck from its tray icon, then choose Yes to retry.")) {
+                throw "Close HubDeck before upgrading the bundled Python runtime."
+            }
+        }
+    }
     Stop-ExistingController
     Stop-ExistingStatusTray
 
     try {
+        if ($UseBundledRuntime) {
+            if (Test-Path -LiteralPath $VenvDir) {
+                try {
+                    Move-Item -LiteralPath $VenvDir -Destination $PreviousVenvDir
+                } catch {
+                    throw "Could not move the previous Python runtime. Fully exit HubDeck and any controller helpers, then retry. $($_.Exception.Message)"
+                }
+            }
+            Move-Item -LiteralPath $StagedVenvDir -Destination $VenvDir
+            $RuntimeInstalled = $true
+        }
+
         if (-not $IsUpgrade) {
             Remove-Item $InstallStatePath -Force -ErrorAction SilentlyContinue
             Remove-Item $StartupShortcut -Force -ErrorAction SilentlyContinue
@@ -806,7 +1026,13 @@ try {
             $Config["hdmi_target"] = $Matching[0]
             Write-Host "Preserving bound HDMI display: $($Matching[0].name)"
         } else {
-            $ChoiceText = Read-Host "Choose the configured TV's HDMI display (1-$($HdmiTargets.Count))"
+            $DisplayChoices = @($HdmiTargets | ForEach-Object {
+                "$($_.name) [EDID $($_.manufacturer):$($_.product)] $($_.path)"
+            })
+            if ($PreserveExisting) {
+                throw "The bound HDMI display must be connected for unattended repair."
+            }
+            $ChoiceText = Read-SetupValue "HDMI display" "Choose the display physically connected to the configured TV." "" $DisplayChoices
             $Choice = 0
             if ((-not [int]::TryParse($ChoiceText, [ref]$Choice)) -or
                 $Choice -lt 1 -or $Choice -gt $HdmiTargets.Count) {
@@ -834,6 +1060,9 @@ try {
                     Remove-Item $TokenPath -Force -ErrorAction SilentlyContinue
                 }
             }
+            if ($ControlMethod -eq "lan") {
+                Show-SetupInstruction "Turn the TV on and connect it to the same network as this PC. When the TV prompts for permission, choose Allow."
+            }
             & $VenvPython $SourceControllerPath --pair
             if ($LASTEXITCODE -ne 0) {
                 if ($ControlMethod -eq "smartthings") {
@@ -849,16 +1078,14 @@ try {
         if (-not $IsUpgrade) {
             Write-Step "Testing Picture Off + wake"
             Write-Host "The TV should go black for about 2 seconds and then return."
-            $TestReady = Read-Host "Run this Picture Off test now? [y/N]"
-            if ($TestReady -notmatch '^[Yy]') {
+            if (-not (Confirm-SetupChoice "Run the Picture Off and wake test now? The TV should go black for about two seconds.")) {
                 throw "No TV command was sent. Automatic startup was not enabled."
             }
             & $VenvPython $SourceControllerPath --test
             if ($LASTEXITCODE -ne 0) {
                 throw "The Picture Off/wake test failed. Automatic startup was not enabled. See $AppDir\controller.log."
             }
-            $Answer = Read-Host "Did the TV actually go black and then come back? [y/N]"
-            if ($Answer -notmatch '^[Yy]') {
+            if (-not (Confirm-SetupChoice "Did the TV actually go black and then come back?")) {
                 throw "Picture Off/wake was not visually confirmed. Automatic startup was not enabled."
             }
         } else {
@@ -900,7 +1127,7 @@ try {
         New-Shortcut `
             -Path (Join-Path $StartMenuDir "Configure Samsung TV Picture Controller.lnk") `
             -Target $PowerShellExe `
-            -Arguments "-NoProfile -ExecutionPolicy Bypass -File `"$AppDir\Configure-QN990FController.ps1`"" `
+            -Arguments "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$AppDir\Configure-QN990FController.ps1`"" `
             -WorkingDirectory $AppDir
         Remove-Item (Join-Path $StartMenuDir "Reauthorize SmartThings.lnk") -Force -ErrorAction SilentlyContinue
         if ($ControlMethod -eq "smartthings") {
@@ -910,11 +1137,16 @@ try {
                 -Arguments "-NoProfile -ExecutionPolicy Bypass -File `"$AppDir\Reauthorize-SmartThings.ps1`"" `
                 -WorkingDirectory $AppDir
         }
-        New-Shortcut `
-            -Path (Join-Path $StartMenuDir "Uninstall Samsung TV Picture Controller.lnk") `
-            -Target $PowerShellExe `
-            -Arguments "-NoProfile -ExecutionPolicy Bypass -File `"$AppDir\Uninstall-QN990FController.ps1`"" `
-            -WorkingDirectory $AppDir
+        $LegacyUninstallLink = Join-Path $StartMenuDir "Uninstall Samsung TV Picture Controller.lnk"
+        if ($RegisteredUninstaller) {
+            Remove-Item -LiteralPath $LegacyUninstallLink -Force -ErrorAction SilentlyContinue
+        } else {
+            New-Shortcut `
+                -Path $LegacyUninstallLink `
+                -Target $PowerShellExe `
+                -Arguments "-NoProfile -ExecutionPolicy Bypass -File `"$AppDir\Uninstall-QN990FController.ps1`"" `
+                -WorkingDirectory $AppDir
+        }
         if ($HasHubDeckScroll) {
             New-Shortcut `
                 -Path (Join-Path $StartMenuDir "Reverse Roller 1 Horizontal Scroll.lnk") `
@@ -922,7 +1154,7 @@ try {
                 -WorkingDirectory $HubDeckScrollDir
         }
 
-        $HubDeckInstaller = Join-Path (Split-Path -Parent $PSScriptRoot) "HubDeck\install_plugin.py"
+        $HubDeckInstaller = Join-Path $HubDeckSource "install_plugin.py"
         if (Test-Path -LiteralPath $HubDeckInstaller -PathType Leaf) {
             & $VenvPython -E -s -B $HubDeckInstaller --upgrade-existing
             if ($LASTEXITCODE -ne 0) {
@@ -931,7 +1163,7 @@ try {
         }
         Write-Step "Starting the controller"
         Remove-Item $StatusPath -Force -ErrorAction SilentlyContinue
-        $CandidateProcess = Start-Process -FilePath $VenvPythonW -ArgumentList "`"$ControllerPath`"" -WorkingDirectory $AppDir -PassThru
+        $CandidateProcess = Start-Process -FilePath $VenvPythonW -ArgumentList $ControllerArguments -WorkingDirectory $AppDir -PassThru
 
         $Started = $false
         for ($Attempt = 0; $Attempt -lt 30; $Attempt++) {
@@ -982,11 +1214,24 @@ try {
             } catch {}
         }
         Stop-ExistingStatusTray
-        Restore-PreviousInstallation
+        try {
+            if ($RuntimeInstalled) {
+                Remove-Item -LiteralPath $VenvDir -Recurse -Force
+            }
+            if (Test-Path -LiteralPath $PreviousVenvDir) {
+                Move-Item -LiteralPath $PreviousVenvDir -Destination $VenvDir
+            }
+            Restore-PreviousInstallation
+        } catch {
+            $KeepBackup = $true
+            throw "Installation failed: $($InstallError.Exception.Message). Rollback failed: $($_.Exception.Message). Backup retained at $BackupDir."
+        }
         throw $InstallError
     }
 } finally {
-    Remove-Item $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $KeepBackup) {
+        Remove-Item $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Host ""
