@@ -33,6 +33,9 @@ on run argv
     set fakeStatusItem's button to current application's NSStatusBarButton's alloc()'s initWithFrame:{{0, 0}, {30, 24}}
     set implementation's statusItem to fakeStatusItem
     set implementation's appDir to (item 2 of argv) & "/"
+    set pairingFixture to current application's NSData's data()
+    set pairingPath to (item 2 of argv) & "/IP-Remote.command"
+    my assertThat((pairingFixture's writeToFile:pairingPath atomically:true) as boolean, "Could not create the pairing helper fixture")
     implementation's buildStatusMenu()
     my assertThat(fakeStatusItem's attachedMenu is missing value, "An attached menu would intercept button actions")
     set previousMask to fakeStatusItem's button's sendActionOn:20 as integer
@@ -50,7 +53,10 @@ on run argv
     set theMenu to implementation's statusMenu
     set theSlider to implementation's volumeSlider
     set allCount to theMenu's numberOfItems() as integer
-    my assertThat(allCount is 14, "All recovery actions, IP Remote and the slider should be retained")
+    my assertThat(allCount is 15, "All recovery actions, IP Remote and the slider should be retained")
+    set settingsItem to theMenu's itemWithTitle:"Settings…"
+    my assertThat(settingsItem is not missing value, "Graphical settings should be available in the full menu")
+    my assertThat((settingsItem's action() as text) is "openSettings:", "Settings must launch the graphical editor")
     set remoteItem to theMenu's itemWithTitle:"TV controls and pairing…"
     my assertThat((remoteItem's action() as text) is "openIPRemote:", "IP Remote must have its own action")
     set rebindItem to theMenu's itemWithTitle:"Rebind HDMI TV…"
