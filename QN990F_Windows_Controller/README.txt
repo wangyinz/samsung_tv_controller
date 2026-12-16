@@ -25,8 +25,8 @@ inactive, the selected monitor changes, or Windows cannot inspect its display
 topology, Picture Off, wake, and TV volume commands are blocked. System volume
 keys keep their ordinary Windows behavior when the TV is not connected.
 
-Run Configure from the Start menu to select the correct HDMI display after
-changing a cable, GPU, adapter, or Windows monitor identity. Existing installs
+Use Rebind HDMI TV from the notification-area menu to select the correct HDMI
+display after changing a cable, GPU, adapter, or Windows monitor identity. Existing installs
 without an HDMI binding will block all TV commands until this is done or the
 installer is rerun. The active HDMI path is checked before each TV command;
 Picture Off normally keeps the HDMI path active while the panel is black.
@@ -436,10 +436,11 @@ Send wake key once:
 
 UNINSTALL
 ---------
-Use Start menu:
-    Samsung TV Picture Controller -> Uninstall Samsung TV Picture Controller
+For the graphical installer, open Settings -> Apps -> Installed apps and
+uninstall Samsung TV Picture Controller. This stops the controller and
+removes the program and Startup shortcuts. Configuration and pairing data
+stay in %LOCALAPPDATA%\QN990FController for reinstall.
 
-Uninstall stops the controller, removes its Startup and Start menu shortcuts,
-and deletes %LOCALAPPDATA%\QN990FController. That deletion includes config.json,
-samsung-token.txt, the private Python environment, status, and logs. It does not
-change the TV itself or revoke entries in the TV's Device Connection Manager.
+For source installations, use Uninstall Samsung TV Picture Controller in
+the Start menu. That script also deletes the controller's local configuration,
+LAN pairing token, and logs. The TV's Device Connection Manager entries remain.
