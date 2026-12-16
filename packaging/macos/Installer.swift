@@ -33,7 +33,7 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scroll.documentView = details
         details.autoresizingMask = [.width]
         details.minSize = NSSize(width: 0, height: 0)
-        details.maxSize = NSSize(width: .greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        details.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         details.isVerticallyResizable = true
         details.textContainer?.widthTracksTextView = true
         progress.style = .spinning
