@@ -28,7 +28,7 @@ for arch in arm64 x86_64; do
 done
 /usr/bin/lipo -create "$stage/arm64" "$stage/x86_64" -output "$contents/MacOS/Installer"
 /usr/bin/plutil -lint "$contents/Info.plist"
-/usr/bin/lipo -verify_arch arm64 x86_64 "$contents/MacOS/Installer"
+/usr/bin/lipo "$contents/MacOS/Installer" -verify_arch arm64 x86_64
 /usr/bin/codesign --force --sign "${MACOS_CODESIGN_IDENTITY:--}" "$app"
 /usr/bin/codesign --verify --strict "$app"
 
